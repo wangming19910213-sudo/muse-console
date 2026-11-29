@@ -107,6 +107,19 @@ const DEFAULT_CHATGPT_BRIDGE = {
   replyTemplate: '图片已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。'
 };
 
+const DEFAULT_FLOW_BRIDGE = {
+  enabled: false,
+  flowUrl: 'https://labs.google/fx/tools/flow',
+  saveDir: '',
+  driveFolderLink: '',
+  syncDelaySeconds: 15,
+  autoSubfolderByDateGroup: false,
+  imageTriggerTag: '[Flow生图]',
+  videoTriggerTag: '[Flow视频]',
+  autoReplyMuse: true,
+  replyTemplate: 'Google Flow {mediaType}已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。'
+};
+
 const DEFAULT_STATE = {
   settings: {
     maxActiveSessions: 20,
@@ -115,7 +128,9 @@ const DEFAULT_STATE = {
     autoSortByLatest: true,
     shareLeaderGoogleForViewer: true,
     keepAwake: false,
-    soundAlerts: true
+    soundAlerts: true,
+    collapseTopTools: false,
+    collapseCommanderDispatch: false
   },
   dailyStats: {
     date: '',
@@ -128,6 +143,7 @@ const DEFAULT_STATE = {
   approver: DEFAULT_APPROVER,
   followUp: DEFAULT_FOLLOW_UP,
   chatgptBridge: DEFAULT_CHATGPT_BRIDGE,
+  flowBridge: DEFAULT_FLOW_BRIDGE,
   cloudProfiles: DEFAULT_CLOUD_PROFILES,
   groups: [
     { id: 'all', name: '全部组员' },
@@ -270,6 +286,10 @@ function mergeDefaultState(raw) {
               : 24
           }))
         : []
+    },
+    flowBridge: {
+      ...DEFAULT_FLOW_BRIDGE,
+      ...(raw.flowBridge || {})
     },
     dailyStats: {
       date: raw.dailyStats?.date || '',
@@ -591,7 +611,7 @@ function sanitizeFilename(name) {
     .replace(/\s+/g, ' ')
     .trim();
   let base = cleaned || `chatgpt_${Date.now()}.png`;
-  const extMatch = base.match(/\.(png|jpg|jpeg|webp)$/i);
+  const extMatch = base.match(/\.(png|jpg|jpeg|webp|mp4|webm|mov)$/i);
   const ext = extMatch ? extMatch[0].toLowerCase() : '.png';
   let stem = extMatch ? base.slice(0, -ext.length).trim() : base;
   // 防止超长中文文件名触发系统路径长度限制，并去掉 Windows 不允许的末尾点/空格
@@ -630,8 +650,8 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
       const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
       const resp = await ses.fetch(imageUrl, {
         headers: {
-          Referer: 'https://chatgpt.com/',
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+          Referer: imageUrl.includes('labs.google') || imageUrl.includes('google') ? 'https://labs.google/' : 'https://chatgpt.com/',
+          Accept: 'image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8'
         }
       });
       if (!resp.ok) {
@@ -640,7 +660,7 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
       const arrBuf = await resp.arrayBuffer();
       buf = Buffer.from(arrBuf);
     } else if (dataUrl && typeof dataUrl === 'string') {
-      const match = dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+      const match = dataUrl.match(/^data:(?:image|video)\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
       const b64 = match ? match[1] : dataUrl;
       buf = Buffer.from(b64, 'base64');
     } else {
