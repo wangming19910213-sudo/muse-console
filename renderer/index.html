@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Muse 多账号指挥台 v0.15.4</title>
   <link rel="stylesheet" href="app.css" />
@@ -75,25 +76,32 @@
       <section id="viewCommander" class="view-pane">
         <header class="topbar has-garland">
           <div id="topGarlandOverlay" class="top-garland-overlay" aria-hidden="true"></div>
-          <div class="topbar-left">
-            <h1 id="currentGroupTitle">🎯 总指挥中心 · 全部组员</h1>
-            <span id="accountCount" class="muted"></span>
+          <div class="topbar-main-row">
+            <div class="topbar-left">
+              <div class="topbar-title-inline">
+                <h1 id="currentGroupTitle">🎯 总指挥中心 · 全部组员</h1>
+                <span id="accountCount" class="muted"></span>
+              </div>
+            </div>
+            <div class="topbar-quick-bar">
+              <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 102px;" />
+              <select id="newAccountGroup"></select>
+              <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
+              <button id="openBridgeBtn" type="button" class="btn-secondary" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
+              <button id="syncAllBtn" type="button" class="btn-ghost" title="同步已唤醒组员最新消息">⟳ 同步</button>
+              <button id="toggleTopToolsBtn" type="button" class="btn-ghost collapse-toggle-btn" title="展开或收起顶部功能按钮栏">🧰 工具栏 ▾</button>
+            </div>
           </div>
-          <div class="topbar-actions">
+          <div id="topbarCollapsibleDrawer" class="topbar-actions topbar-drawer">
             <button id="keepAwakeBtn" type="button" class="btn-ghost keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
             <button id="modeToggleBtn" type="button" class="btn-ghost" title="切换黑天 / 白天底色">🌙 黑天模式</button>
             <button id="openThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
-            <button id="openBridgeBtn" type="button" class="btn-ghost" title="本地 ChatGPT 自动生图桥接设置">🎨 生图桥接</button>
             <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
             <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
             <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
             <button id="openBackupBtn" type="button" class="btn-ghost">💾 备份</button>
             <button id="openTableImportBtn" type="button" class="btn-ghost" title="从表格批量导入组员与 Muse Cookie">📊 表格导入</button>
             <button id="batchImportChromeBtn" type="button" class="btn-ghost">📥 Chrome名单</button>
-            <button id="syncAllBtn" type="button" class="btn-ghost">⟳ 同步已唤醒</button>
-            <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 108px;" />
-            <select id="newAccountGroup"></select>
-            <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
           </div>
         </header>
 
@@ -122,41 +130,49 @@
             </div>
           </div>
 
-          <!-- 顶部调度下发栏 -->
-          <div class="panel-card">
+          <!-- 顶部调度下发栏（支持一键收纳） -->
+          <div id="cmdDispatchCard" class="panel-card">
             <div class="panel-title-row">
-              <strong>📡 指挥调度 · 批量/定向下发</strong>
-              <div class="scope-tabs">
-                <button type="button" class="scope-tab active" data-scope="all">全部组员</button>
-                <button type="button" class="scope-tab" data-scope="group">按分组</button>
-                <button type="button" class="scope-tab" data-scope="individual">指定个人</button>
+              <div class="panel-title-left">
+                <strong>📡 指挥调度 · 批量/定向下发</strong>
+                <span id="cmdDispatchCollapsedHint" class="muted hidden">（已收纳，点击右侧展开下发指令）</span>
+              </div>
+              <div class="panel-title-right">
+                <div id="cmdScopeTabsWrap" class="scope-tabs">
+                  <button type="button" class="scope-tab active" data-scope="all">全部组员</button>
+                  <button type="button" class="scope-tab" data-scope="group">按分组</button>
+                  <button type="button" class="scope-tab" data-scope="individual">指定个人</button>
+                </div>
+                <button id="toggleDispatchBtn" type="button" class="btn-ghost xs-btn collapse-toggle-btn" title="收纳或展开下发面板">▾ 收纳</button>
               </div>
             </div>
 
-            <div id="cmdGroupPicker" class="picker-row hidden">
-              <span class="muted">选择目标分组：</span>
-              <select id="cmdTargetGroupSelect"></select>
-            </div>
-
-            <div id="cmdMemberPicker" class="member-chips hidden"></div>
-
-            <div class="dispatch-presets-bar">
-              <span class="muted">⚡ 快捷预设：</span>
-              <div id="cmdPresetPills" class="cmd-preset-pills"></div>
-              <button id="cmdAddPresetBtn" type="button" class="btn-ghost xs-btn">+ 新增预设</button>
-            </div>
-
-            <div class="dispatch-input-row">
-              <textarea id="cmdMessageInput" rows="2" placeholder="输入要下发给选中组员的任务或指令...（Ctrl+Enter / Command+Enter 快速发送）"></textarea>
-              <div class="btn-overlay-wrap">
-                <span id="btnCornerOverlay" class="btn-corner-overlay" aria-hidden="true"></span>
-                <button id="cmdSendBtn" type="button" class="btn-primary dispatch-btn">发送指令</button>
+            <div id="cmdDispatchBody" class="dispatch-collapsible-body">
+              <div id="cmdGroupPicker" class="picker-row hidden">
+                <span class="muted">选择目标分组：</span>
+                <select id="cmdTargetGroupSelect"></select>
               </div>
-            </div>
 
-            <div id="cmdDispatchLog" class="dispatch-log hidden"></div>
-            <div id="cmdRetryWrap" class="retry-wrap hidden">
-              <button id="cmdRetryFailedBtn" type="button" class="btn-secondary xs-btn">🔁 重发失败项</button>
+              <div id="cmdMemberPicker" class="member-chips hidden"></div>
+
+              <div class="dispatch-presets-bar">
+                <span class="muted">⚡ 快捷预设：</span>
+                <div id="cmdPresetPills" class="cmd-preset-pills"></div>
+                <button id="cmdAddPresetBtn" type="button" class="btn-ghost xs-btn">+ 新增预设</button>
+              </div>
+
+              <div class="dispatch-input-row">
+                <textarea id="cmdMessageInput" rows="2" placeholder="输入要下发给选中组员的任务或指令...（Ctrl+Enter / Command+Enter 快速发送）"></textarea>
+                <div class="btn-overlay-wrap">
+                  <span id="btnCornerOverlay" class="btn-corner-overlay" aria-hidden="true"></span>
+                  <button id="cmdSendBtn" type="button" class="btn-primary dispatch-btn">发送指令</button>
+                </div>
+              </div>
+
+              <div id="cmdDispatchLog" class="dispatch-log hidden"></div>
+              <div id="cmdRetryWrap" class="retry-wrap hidden">
+                <button id="cmdRetryFailedBtn" type="button" class="btn-secondary xs-btn">🔁 重发失败项</button>
+              </div>
             </div>
           </div>
 
@@ -738,16 +754,25 @@
     </div>
   </div>
 
-  <!-- 🎨 本地 ChatGPT 自动生图桥接设置弹窗 -->
+  <!-- 🎨 本地 ChatGPT & 🌊 Google Flow 自动生成桥接设置弹窗 -->
   <div id="bridgeModal" class="modal hidden">
     <div class="dialog-box xl-dialog">
       <div class="dialog-head-row">
-        <h3>🎨 本地 ChatGPT 自动生图桥接（v0.15.4 全能挂机版）</h3>
-        <label class="switch-label">
-          <input id="bridgeEnabledToggle" type="checkbox" />
-          <span><b>启用自动生图桥接</b></span>
-        </label>
+        <h3>🎨 ChatGPT 生图 & 🌊 Google Flow 生图/视频桥接</h3>
+        <div class="side-tabs compact-tabs">
+          <button id="tabBridgeGpt" type="button" class="side-tab active">🎨 ChatGPT 生图</button>
+          <button id="tabBridgeFlow" type="button" class="side-tab">🌊 Google Flow 生图/视频</button>
+        </div>
       </div>
+
+      <div id="paneBridgeGpt" class="tab-content-col">
+        <div class="dialog-head-row" style="margin-bottom:2px;">
+          <span class="muted">监听 Muse <code>[生图]</code> 指令，自动调用本地 ChatGPT 生成并保存图片</span>
+          <label class="switch-label">
+            <input id="bridgeEnabledToggle" type="checkbox" />
+            <span><b>启用 ChatGPT 生图桥接</b></span>
+          </label>
+        </div>
       <p class="hint-text">
         开启后，只要组员 Muse 输出 <code>[生图] 提示词内容 | 文件名.png</code>，软件自动调用本地 ChatGPT 出图、静默保存到同步目录、等待云端上传并自动通知 Muse。支持自动开新聊天防串图、共享号池限流自动切号与按日期/分组建目录。
       </p>
@@ -835,16 +860,72 @@
         </div>
       </div>
 
+      </div>
+
+      <!-- 🌊 Google Flow 生图 & 视频桥接配置面板 -->
+      <div id="paneBridgeFlow" class="tab-content-col hidden">
+        <div class="dialog-head-row" style="margin-bottom:2px;">
+          <span class="muted">监听 Muse <code>[Flow生图]</code> 与 <code>[Flow视频]</code> 指令，自动抓取最新生成的图片或视频</span>
+          <label class="switch-label">
+            <input id="flowEnabledToggle" type="checkbox" />
+            <span><b>启用 Google Flow 桥接</b></span>
+          </label>
+        </div>
+
+        <div class="mini-card">
+          <label class="field-label">🌐 Google Flow 工作台网址（默认 https://labs.google/fx/tools/flow，可改为你的具体项目页 URL）</label>
+          <input id="flowUrlInput" type="text" value="https://labs.google/fx/tools/flow" placeholder="https://labs.google/fx/tools/flow" />
+
+          <label class="field-label">📁 本地保存根目录（可与 ChatGPT 共用 Google Drive 同步目录，或单独指定）</label>
+          <div class="row-reply-bar">
+            <input id="flowSaveDirInput" type="text" placeholder="点击右侧选择本地保存文件夹（留空则沿用 ChatGPT 保存目录）..." readonly />
+            <button id="flowSelectFolderBtn" type="button" class="btn-secondary">选择文件夹</button>
+          </div>
+
+          <label class="field-label">🔗 对应的 Google Drive 云端文件夹链接或路径（留空则沿用 ChatGPT 云端目录）</label>
+          <input id="flowDriveFolderLinkInput" type="text" placeholder="例如：https://drive.google.com/drive/folders/..." />
+
+          <div class="three-col-grid">
+            <div>
+              <label class="field-label">🖼️ Flow 生图触发前缀</label>
+              <input id="flowImageTagInput" type="text" value="[Flow生图]" placeholder="[Flow生图]" />
+            </div>
+            <div>
+              <label class="field-label">🎬 Flow 视频触发前缀</label>
+              <input id="flowVideoTagInput" type="text" value="[Flow视频]" placeholder="[Flow视频]" />
+            </div>
+            <div>
+              <label class="field-label">⏳ 云端同步延迟（秒）</label>
+              <input id="flowSyncDelayInput" type="number" min="0" max="120" value="15" />
+            </div>
+          </div>
+
+          <div class="two-col-grid" style="margin-top:4px;">
+            <label class="switch-label">
+              <input id="flowAutoSubfolderToggle" type="checkbox" />
+              <span>📂 按「日期 / 分组」自动建子文件夹</span>
+            </label>
+            <label class="switch-label">
+              <input id="flowAutoReplyToggle" type="checkbox" checked />
+              <span>📨 抓取保存后自动通知对应组员 Muse</span>
+            </label>
+          </div>
+
+          <label class="field-label">自动回复给 Muse 的话术模板（<code>{mediaType}</code>=图片/视频，<code>{filename}</code>=文件名，<code>{folder}</code>=目录）</label>
+          <input id="flowReplyTemplateInput" type="text" value="Google Flow {mediaType}已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。" />
+        </div>
+      </div>
+
       <div class="mini-card">
         <div class="mini-card-title">
-          <span>📋 自动生图桥接实时日志</span>
+          <span>📋 自动生图 / Google Flow 桥接实时日志</span>
           <button id="bridgeClearLogBtn" type="button" class="btn-ghost xs-btn">清空日志</button>
         </div>
-        <div id="bridgeLogList" class="dispatch-log" style="max-height: 110px;">暂无生图任务记录</div>
+        <div id="bridgeLogList" class="dispatch-log" style="max-height: 110px;">暂无生成任务记录</div>
       </div>
       <div class="dialog-actions">
         <button id="bridgeCancelBtn" type="button" class="btn-ghost">关闭</button>
-        <button id="bridgeSaveBtn" type="button" class="btn-primary">保存桥接配置</button>
+        <button id="bridgeSaveBtn" type="button" class="btn-primary">保存全部桥接配置</button>
       </div>
     </div>
   </div>
@@ -870,6 +951,36 @@
         <button id="chatgptTestRunBtn" type="button" class="btn-primary">🎨 测试自动生图并保存</button>
       </div>
       <div id="chatgptWebviewHost" class="webview-host"></div>
+    </div>
+  </div>
+
+
+  <!-- 🌊 组员专属本地 Google Flow 浏览器弹窗（支持生图 & 视频抓取） -->
+  <div id="flowModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <strong id="flowModalTitle">组员 Google Flow 工作台</strong>
+          <span id="flowModalPartition" class="badge"></span>
+          <span id="flowStatusBadge" class="badge status-badge">独立本地会话</span>
+        </div>
+        <div class="modal-actions">
+          <button id="flowGrabImageBtn" type="button" class="btn-secondary" title="立即抓取当前 Flow 页面最新生成的图片到本地目录">🖼️ 保存当前Flow图</button>
+          <button id="flowGrabVideoBtn" type="button" class="btn-secondary" title="立即抓取当前 Flow 页面最新生成的视频(.mp4)到本地目录">🎬 保存当前Flow视频</button>
+          <button id="flowCookieBtn" type="button" class="btn-ghost">🍪 导入 Cookie</button>
+          <button id="flowReloadBtn" type="button" class="btn-ghost">⟳ 刷新</button>
+          <button id="flowCloseBtn" type="button" class="btn-danger">收起到后台</button>
+        </div>
+      </div>
+      <div class="quick-reply-bar">
+        <select id="flowTestTypeSelect" style="width: 118px; flex-shrink: 0;">
+          <option value="image">🖼️ Flow生图</option>
+          <option value="video">🎬 Flow视频</option>
+        </select>
+        <input id="flowTestPromptInput" type="text" placeholder="测试 Flow 指令：提示词内容 | 文件名(.png 或 .mp4)（回车直接发送并自动抓取保存）" />
+        <button id="flowTestRunBtn" type="button" class="btn-primary">🌊 发送并抓取保存</button>
+      </div>
+      <div id="flowWebviewHost" class="webview-host"></div>
     </div>
   </div>
 
