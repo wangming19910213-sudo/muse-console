@@ -44,6 +44,32 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npm run dist:mac
 
+      - name: Create macOS one-click unlock script
+        if: matrix.platform == 'macOS'
+        run: |
+          node -e '
+          const fs = require("fs");
+          const script = [
+            "#!/bin/bash",
+            "echo \"==========================================\"",
+            "echo \"   Muse 多账号指挥台 · 首次打开一键解锁\"",
+            "echo \"==========================================\"",
+            "APP_PATH=\"/Applications/Muse多账号指挥台.app\"",
+            "if [ ! -d \"$APP_PATH\" ]; then",
+            "  echo \"未在「应用程序」中找到 Muse多账号指挥台！\"",
+            "  echo \"请先双击 .dmg，把软件拖进「应用程序」文件夹，再右键打开本文件。\"",
+            "  read -p \"按回车键关闭...\"",
+            "  exit 1",
+            "fi",
+            "echo \"正在解除 macOS 安全拦截...\"",
+            "xattr -cr \"$APP_PATH\"",
+            "echo \"解锁成功！正在启动 Muse 多账号指挥台...\"",
+            "open \"$APP_PATH\"",
+            "sleep 2"
+          ].join("\n") + "\n";
+          fs.writeFileSync("dist/首次打开点我.command", script, { mode: 0o755 });
+          '
+
       - name: Upload Windows artifacts
         if: matrix.platform == 'Windows'
         uses: actions/upload-artifact@v4
@@ -61,6 +87,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.zip
+            dist/首次打开点我.command
           if-no-files-found: error
 
       - name: Attach to GitHub Release (on tag push)
@@ -71,3 +98,4 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*.zip
+            dist/首次打开点我.command
