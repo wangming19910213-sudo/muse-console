@@ -74,7 +74,7 @@
     <main class="main-area">
       <!-- 视图 1：总指挥中心 -->
       <section id="viewCommander" class="view-pane">
-        <header class="topbar has-garland">
+        <header id="commanderTopbar" class="topbar has-garland is-compact">
           <div id="topGarlandOverlay" class="top-garland-overlay" aria-hidden="true"></div>
           <div class="topbar-main-row">
             <div class="topbar-left">
@@ -84,24 +84,24 @@
               </div>
             </div>
             <div class="topbar-quick-bar">
-              <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 102px;" />
-              <select id="newAccountGroup"></select>
-              <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
-              <button id="openBridgeBtn" type="button" class="btn-secondary" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
-              <button id="syncAllBtn" type="button" class="btn-ghost" title="同步已唤醒组员最新消息">⟳ 同步</button>
-              <button id="toggleTopToolsBtn" type="button" class="btn-ghost collapse-toggle-btn" title="展开或收起顶部功能按钮栏">🧰 工具栏 ▾</button>
+              <button id="toggleTopToolsBtn" type="button" class="btn-secondary collapse-toggle-btn" title="展开或收起顶部菜单栏（添加组员、生图/Flow桥接、主题、云端库等）">☰ 顶部菜单 ▸</button>
             </div>
           </div>
-          <div id="topbarCollapsibleDrawer" class="topbar-actions topbar-drawer">
+          <div id="topbarCollapsibleDrawer" class="topbar-actions topbar-drawer collapsed">
             <button id="keepAwakeBtn" type="button" class="btn-ghost keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
             <button id="modeToggleBtn" type="button" class="btn-ghost" title="切换黑天 / 白天底色">🌙 黑天模式</button>
             <button id="openThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
+            <button id="openBridgeBtn" type="button" class="btn-ghost" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
             <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
             <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
             <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
             <button id="openBackupBtn" type="button" class="btn-ghost">💾 备份</button>
             <button id="openTableImportBtn" type="button" class="btn-ghost" title="从表格批量导入组员与 Muse Cookie">📊 表格导入</button>
             <button id="batchImportChromeBtn" type="button" class="btn-ghost">📥 Chrome名单</button>
+            <button id="syncAllBtn" type="button" class="btn-ghost">⟳ 同步已唤醒</button>
+            <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 108px;" />
+            <select id="newAccountGroup"></select>
+            <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
           </div>
         </header>
 
@@ -130,24 +130,24 @@
             </div>
           </div>
 
-          <!-- 顶部调度下发栏（支持一键收纳） -->
-          <div id="cmdDispatchCard" class="panel-card">
+          <!-- 顶部调度下发栏（支持一键折叠/展开） -->
+          <div id="cmdDispatchCard" class="panel-card is-collapsed">
             <div class="panel-title-row">
               <div class="panel-title-left">
                 <strong>📡 指挥调度 · 批量/定向下发</strong>
-                <span id="cmdDispatchCollapsedHint" class="muted hidden">（已收纳，点击右侧展开下发指令）</span>
+                <span id="cmdDispatchCollapsedHint" class="muted">（已折叠，点击右侧展开下发指令）</span>
               </div>
               <div class="panel-title-right">
-                <div id="cmdScopeTabsWrap" class="scope-tabs">
+                <div id="cmdScopeTabsWrap" class="scope-tabs hidden">
                   <button type="button" class="scope-tab active" data-scope="all">全部组员</button>
                   <button type="button" class="scope-tab" data-scope="group">按分组</button>
                   <button type="button" class="scope-tab" data-scope="individual">指定个人</button>
                 </div>
-                <button id="toggleDispatchBtn" type="button" class="btn-ghost xs-btn collapse-toggle-btn" title="收纳或展开下发面板">▾ 收纳</button>
+                <button id="toggleDispatchBtn" type="button" class="btn-secondary xs-btn collapse-toggle-btn" title="展开或折叠群发指令面板">▸ 展开下发</button>
               </div>
             </div>
 
-            <div id="cmdDispatchBody" class="dispatch-collapsible-body">
+            <div id="cmdDispatchBody" class="dispatch-collapsible-body collapsed">
               <div id="cmdGroupPicker" class="picker-row hidden">
                 <span class="muted">选择目标分组：</span>
                 <select id="cmdTargetGroupSelect"></select>
@@ -197,6 +197,7 @@
                 <button type="button" class="filter-pill" data-filter="awake">⚡ 已唤醒</button>
                 <button type="button" class="filter-pill" data-filter="need-login">⚠️ 未登录</button>
               </div>
+              <button id="markAllReadBtn" type="button" class="btn-ghost xs-btn mark-all-read-btn" title="清除所有组员卡片的红色新消息边框">✓ 一键全部已读</button>
               <span id="cmdOnlineSummary" class="muted"></span>
             </div>
           </div>
@@ -914,6 +915,39 @@
           <label class="field-label">自动回复给 Muse 的话术模板（<code>{mediaType}</code>=图片/视频，<code>{filename}</code>=文件名，<code>{folder}</code>=目录）</label>
           <input id="flowReplyTemplateInput" type="text" value="Google Flow {mediaType}已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。" />
         </div>
+
+        <!-- 🌊 Google Flow 共享账号池 -->
+        <div class="mini-card">
+          <div class="mini-card-title">
+            <span>🌊 Google Flow 共享账号池（按单号独立冷却 · 限流自动切号）</span>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button id="openFlowPoolImportBtn" type="button" class="btn-secondary xs-btn">📊 批量导入号池</button>
+              <label class="switch-label">
+                <input id="flowUseSharedPoolToggle" type="checkbox" />
+                <span><b>优先使用共享号池</b></span>
+              </label>
+            </div>
+          </div>
+          <p class="hint-text">
+            开启后，所有组员的 <code>[Flow生图]</code> 与 <code>[Flow视频]</code> 任务自动从号池调度空闲 Google 账号；某号点数/额度耗尽后按其<b>专属冷却时长（如 24 小时或 3 小时）</b>自动冷却并无缝切换下一个可用号。
+          </p>
+          <div id="flowPoolList" class="batch-list" style="max-height: 175px;">
+            <div class="muted">暂无 Flow 共享池账号，可在下方单条添加或点「📊 批量导入号池」。</div>
+          </div>
+          <div class="pool-add-row">
+            <input id="flowPoolNewNameInput" type="text" placeholder="备注（如：Flow-01）" style="width: 120px;" />
+            <select id="flowPoolNewCategorySelect" style="width: 92px;" title="账号分类">
+              <option value="免费号">免费号</option>
+              <option value="Pro号">Pro号</option>
+              <option value="Ultra号">Ultra号</option>
+              <option value="其他">其他</option>
+            </select>
+            <input id="flowPoolNewCooldownInput" type="number" min="0.5" max="168" step="0.5" value="24" style="width: 72px;" title="额度耗尽后的冷却小时数" />
+            <span class="muted" style="white-space:nowrap;">小时</span>
+            <input id="flowPoolNewCookieInput" type="text" placeholder="Google Flow Cookie JSON（选填）" style="flex: 1;" />
+            <button id="flowPoolAddBtn" type="button" class="btn-secondary">+ 加入号池</button>
+          </div>
+        </div>
       </div>
 
       <div class="mini-card">
@@ -984,10 +1018,10 @@
     </div>
   </div>
 
-  <!-- 📊 ChatGPT 共享号池批量导入弹窗 -->
+  <!-- 📊 共享号池批量导入弹窗（兼容 ChatGPT 与 Google Flow） -->
   <div id="poolBatchImportModal" class="modal hidden">
     <div class="dialog-box xl-dialog">
-      <h3>📊 批量导入 ChatGPT 共享账号池（含备注、分类与冷却时长）</h3>
+      <h3 id="poolBatchImportTitle">📊 批量导入共享账号池（含备注、分类与冷却时长）</h3>
       <p class="hint-text">
         支持直接从 <b>Google 表格 / Excel</b> 复制粘贴（Tab 或 <code>|</code> 分隔，也支持上传 CSV/TSV）：<br/>
         格式：<code>账号备注</code> | <code>分类(免费号/Plus号/Team号/其他)</code> | <code>冷却小时数(默认24，Plus默认3)</code> | <code>ChatGPT Cookie JSON(选填)</code>

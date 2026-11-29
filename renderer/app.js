@@ -66,6 +66,11 @@ let activeChatGptAccount = null;
 const flowWebviewMap = new Map();
 let activeFlowAccount = null;
 const flowBusyAccounts = new Set();
+const flowPoolBusyIds = new Set();
+let activeFlowRunnerKey = null;
+let activeFlowPartition = '';
+let activeFlowLabel = '';
+let poolImportTarget = 'chatgpt'; // 'chatgpt' | 'flow'
 const bridgeLogs = [];
 const processedBridgeKeys = new Set();
 const bridgeBusyAccounts = new Set();
@@ -327,6 +332,7 @@ const maxActiveInput = document.getElementById('maxActiveInput');
 const wakeCurrentGroupBtn = document.getElementById('wakeCurrentGroupBtn');
 const sleepAllBtn = document.getElementById('sleepAllBtn');
 const clearCacheBtn = document.getElementById('clearCacheBtn');
+const commanderTopbar = document.getElementById('commanderTopbar');
 const toggleTopToolsBtn = document.getElementById('toggleTopToolsBtn');
 const topbarCollapsibleDrawer = document.getElementById('topbarCollapsibleDrawer');
 const cmdDispatchCard = document.getElementById('cmdDispatchCard');
@@ -334,6 +340,7 @@ const cmdDispatchCollapsedHint = document.getElementById('cmdDispatchCollapsedHi
 const cmdScopeTabsWrap = document.getElementById('cmdScopeTabsWrap');
 const toggleDispatchBtn = document.getElementById('toggleDispatchBtn');
 const cmdDispatchBody = document.getElementById('cmdDispatchBody');
+const markAllReadBtn = document.getElementById('markAllReadBtn');
 
 const navCommanderBtn = document.getElementById('navCommanderBtn');
 const navLeaderBtn = document.getElementById('navLeaderBtn');
@@ -486,6 +493,15 @@ const flowSyncDelayInput = document.getElementById('flowSyncDelayInput');
 const flowAutoSubfolderToggle = document.getElementById('flowAutoSubfolderToggle');
 const flowAutoReplyToggle = document.getElementById('flowAutoReplyToggle');
 const flowReplyTemplateInput = document.getElementById('flowReplyTemplateInput');
+const flowUseSharedPoolToggle = document.getElementById('flowUseSharedPoolToggle');
+const flowPoolList = document.getElementById('flowPoolList');
+const openFlowPoolImportBtn = document.getElementById('openFlowPoolImportBtn');
+const flowPoolNewNameInput = document.getElementById('flowPoolNewNameInput');
+const flowPoolNewCategorySelect = document.getElementById('flowPoolNewCategorySelect');
+const flowPoolNewCooldownInput = document.getElementById('flowPoolNewCooldownInput');
+const flowPoolNewCookieInput = document.getElementById('flowPoolNewCookieInput');
+const flowPoolAddBtn = document.getElementById('flowPoolAddBtn');
+const poolBatchImportTitle = document.getElementById('poolBatchImportTitle');
 
 // 组员专属 Google Flow 弹窗 DOM
 const flowModal = document.getElementById('flowModal');
@@ -4183,8 +4199,14 @@ clearCacheBtn.addEventListener('click', async () => {
       partitions.push(getPartitionForAccount(a.id));
       partitions.push(getChatGptPartition(a.id));
     });
+    (state?.accounts || []).forEach((a) => {
+      partitions.push(getFlowPartition(a.id));
+    });
     (state?.chatgptBridge?.pool || []).forEach((p) => {
       partitions.push(getPoolPartition(p.id));
+    });
+    (state?.flowBridge?.pool || []).forEach((p) => {
+      partitions.push(getFlowPoolPartition(p.id));
     });
     const res = await window.deskAPI.clearWebCache(partitions);
     if (res && res.ok) {
@@ -4687,8 +4709,8 @@ function formatRemainingCooldown(ms) {
 
 function getPoolCatBadgeClass(cat) {
   const c = String(cat || '');
-  if (c.includes('Plus') || c.toLowerCase().includes('plus')) return 'cat-plus';
-  if (c.includes('Team') || c.toLowerCase().includes('team')) return 'cat-team';
+  if (c.includes('Plus') || c.includes('Pro') || c.toLowerCase().includes('plus') || c.toLowerCase().includes('pro')) return 'cat-plus';
+  if (c.includes('Team') || c.includes('Ultra') || c.toLowerCase().includes('team') || c.toLowerCase().includes('ultra')) return 'cat-team';
   if (c.includes('免费') || c.toLowerCase().includes('free')) return 'cat-free';
   return 'cat-other';
 }
@@ -4955,15 +4977,28 @@ function renderPoolImportPreview() {
   return rows;
 }
 
-openPoolImportBtn.addEventListener('click', () => {
+function openPoolBatchImportFor(target) {
+  poolImportTarget = target;
+  poolBatchImportTitle.textContent =
+    target === 'flow'
+      ? '📊 批量导入 Google Flow 共享账号池（含备注、分类与冷却时长）'
+      : '📊 批量导入 ChatGPT 共享账号池（含备注、分类与冷却时长）';
   poolImportTextarea.value = '';
   poolImportPreview.innerHTML = `<div class="muted">粘贴表格内容后点击「🔍 预览解析结果」，或直接点击「确认批量导入号池」。</div>`;
   poolBatchImportModal.classList.remove('hidden');
-});
+}
+
+openPoolImportBtn.addEventListener('click', () => openPoolBatchImportFor('chatgpt'));
+openFlowPoolImportBtn.addEventListener('click', () => openPoolBatchImportFor('flow'));
 poolImportCancelBtn.addEventListener('click', () => poolBatchImportModal.classList.add('hidden'));
 poolImportExampleBtn.addEventListener('click', () => {
-  poolImportTextarea.value =
-    '账号备注\t分类\t冷却小时数\tChatGPT Cookie JSON\n免费-01\t免费号\t24\t[{"name":"__Secure-next-auth.session-token","value":"example","domain":".chatgpt.com"}]\n免费-02\t免费号\t24\t\nPlus-01\tPlus号\t3\t';
+  if (poolImportTarget === 'flow') {
+    poolImportTextarea.value =
+      '账号备注\t分类\t冷却小时数\tGoogle Flow Cookie JSON\nFlow-01\t免费号\t24\t[{"name":"SID","value":"example","domain":".google.com"}]\nFlow-Pro-01\tPro号\t3\t';
+  } else {
+    poolImportTextarea.value =
+      '账号备注\t分类\t冷却小时数\tChatGPT Cookie JSON\n免费-01\t免费号\t24\t[{"name":"__Secure-next-auth.session-token","value":"example","domain":".chatgpt.com"}]\n免费-02\t免费号\t24\t\nPlus-01\tPlus号\t3\t';
+  }
   renderPoolImportPreview();
 });
 poolImportParseBtn.addEventListener('click', () => renderPoolImportPreview());
@@ -4985,7 +5020,9 @@ poolImportConfirmBtn.addEventListener('click', async () => {
     return;
   }
 
-  state.chatgptBridge.pool = state.chatgptBridge.pool || [];
+  const isFlow = poolImportTarget === 'flow';
+  const bridgeObj = isFlow ? state.flowBridge : state.chatgptBridge;
+  bridgeObj.pool = bridgeObj.pool || [];
   let added = 0;
   let updated = 0;
   let cookieOk = 0;
@@ -4993,14 +5030,14 @@ poolImportConfirmBtn.addEventListener('click', async () => {
 
   for (let i = 0; i < rows.length; i += 1) {
     const r = rows[i];
-    let item = state.chatgptBridge.pool.find((x) => x.name === r.name);
+    let item = bridgeObj.pool.find((x) => x.name === r.name);
     if (item) {
       item.category = r.category;
       item.cooldownHours = r.cooldownHours;
       updated += 1;
     } else {
       item = {
-        id: `p${baseTs}_${i}`,
+        id: `${isFlow ? 'fp' : 'p'}${baseTs}_${i}`,
         name: r.name,
         category: r.category,
         cooldownHours: r.cooldownHours,
@@ -5008,13 +5045,13 @@ poolImportConfirmBtn.addEventListener('click', async () => {
         cooldownUntil: 0,
         usedCount: 0
       };
-      state.chatgptBridge.pool.push(item);
+      bridgeObj.pool.push(item);
       added += 1;
     }
 
     if (r.cookieValid && r.cookieRaw) {
       const res = await window.deskAPI.importCookiesJson({
-        partitionName: getPoolPartition(item.id),
+        partitionName: isFlow ? getFlowPoolPartition(item.id) : getPoolPartition(item.id),
         cookiesJson: r.cookieRaw
       });
       if (res && res.ok) cookieOk += 1;
@@ -5022,9 +5059,10 @@ poolImportConfirmBtn.addEventListener('click', async () => {
   }
 
   await persist();
-  renderBridgePoolList();
+  if (isFlow) renderFlowPoolList();
+  else renderBridgePoolList();
   poolBatchImportModal.classList.add('hidden');
-  showToast(`📊 号池导入完成：新增 ${added} 个，更新 ${updated} 个，已写入 Cookie ${cookieOk} 个`, 4200);
+  showToast(`📊 ${isFlow ? 'Flow ' : ''}号池导入完成：新增 ${added} 个，更新 ${updated} 个，已写入 Cookie ${cookieOk} 个`, 4200);
 });
 
 function pickAvailablePoolAccount(excludeIds = new Set()) {
@@ -5550,10 +5588,12 @@ openBridgeBtn.addEventListener('click', () => {
   flowSyncDelayInput.value = String(fCfg.syncDelaySeconds ?? 15);
   flowAutoSubfolderToggle.checked = Boolean(fCfg.autoSubfolderByDateGroup);
   flowAutoReplyToggle.checked = fCfg.autoReplyMuse !== false;
+  flowUseSharedPoolToggle.checked = Boolean(fCfg.useSharedPool);
   flowReplyTemplateInput.value =
     fCfg.replyTemplate || 'Google Flow {mediaType}已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。';
 
   renderBridgePoolList();
+  renderFlowPoolList();
   bridgeLogList.innerHTML = bridgeLogs.length
     ? bridgeLogs.map((l) => `<div>${escapeHtml(l)}</div>`).join('')
     : '暂无生图任务记录';
@@ -5606,6 +5646,8 @@ bridgeSaveBtn.addEventListener('click', async () => {
     videoTriggerTag: flowVideoTagInput.value.trim() || '[Flow视频]',
     syncDelaySeconds: flowDelayVal,
     autoSubfolderByDateGroup: flowAutoSubfolderToggle.checked,
+    useSharedPool: flowUseSharedPoolToggle.checked,
+    pool: Array.isArray(state.flowBridge?.pool) ? state.flowBridge.pool : [],
     autoReplyMuse: flowAutoReplyToggle.checked,
     replyTemplate:
       flowReplyTemplateInput.value.trim() ||
@@ -5636,17 +5678,35 @@ chatgptTestRunBtn.addEventListener('click', async () => {
 
 /* ================= 笔记本小屏收纳折叠（顶部工具栏 & 指挥调度栏） ================= */
 function applyCollapsibleLayoutState() {
-  const topCollapsed = Boolean(state?.settings?.collapseTopTools);
+  const topCollapsed = state?.settings?.collapseTopTools !== false;
   topbarCollapsibleDrawer.classList.toggle('collapsed', topCollapsed);
-  toggleTopToolsBtn.textContent = topCollapsed ? '🧰 工具栏 ▸' : '🧰 工具栏 ▾';
+  if (commanderTopbar) commanderTopbar.classList.toggle('is-compact', topCollapsed);
+  toggleTopToolsBtn.textContent = topCollapsed ? '☰ 顶部菜单 ▸' : '☰ 收起菜单 ▾';
 
-  const dispatchCollapsed = Boolean(state?.settings?.collapseCommanderDispatch);
+  const dispatchCollapsed = state?.settings?.collapseCommanderDispatch !== false;
   cmdDispatchBody.classList.toggle('collapsed', dispatchCollapsed);
   cmdDispatchCard.classList.toggle('is-collapsed', dispatchCollapsed);
   cmdScopeTabsWrap.classList.toggle('hidden', dispatchCollapsed);
   cmdDispatchCollapsedHint.classList.toggle('hidden', !dispatchCollapsed);
-  toggleDispatchBtn.textContent = dispatchCollapsed ? '▸ 展开下发' : '▾ 收纳';
+  toggleDispatchBtn.textContent = dispatchCollapsed ? '▸ 展开下发' : '▾ 收起';
 }
+
+markAllReadBtn.addEventListener('click', async () => {
+  let clearedCount = 0;
+  (state.accounts || []).forEach((acc) => {
+    if (acc.hasUnread) {
+      acc.hasUnread = false;
+      clearedCount += 1;
+    }
+  });
+  await persist();
+  if (quickFilter === 'unread') {
+    renderCommanderFeed();
+  } else {
+    (state.accounts || []).forEach((acc) => patchEntityRowDOM(acc, false));
+  }
+  showToast(clearedCount > 0 ? `✓ 已将 ${clearedCount} 个组员标为已读并消除红框` : '当前没有未读红框提示');
+});
 
 toggleTopToolsBtn.addEventListener('click', async () => {
   state.settings.collapseTopTools = !Boolean(state.settings.collapseTopTools);
@@ -5660,9 +5720,13 @@ toggleDispatchBtn.addEventListener('click', async () => {
   await persist();
 });
 
-/* ================= 🌊 Google Flow 生图 & 视频自动抓取桥接 ================= */
+/* ================= 🌊 Google Flow 生图 & 视频自动抓取桥接（含独立共享账号池） ================= */
 function getFlowPartition(accountId) {
   return `persist:flow_${accountId}`;
+}
+
+function getFlowPoolPartition(poolId) {
+  return `persist:flow_pool_${poolId}`;
 }
 
 function getEffectiveFlowSaveDir() {
@@ -5677,19 +5741,18 @@ function getEffectiveFlowDriveLink() {
   return (fCfg.driveFolderLink || gCfg.driveFolderLink || '').trim();
 }
 
-function ensureFlowWebview(account) {
-  if (flowWebviewMap.has(account.id)) {
-    return flowWebviewMap.get(account.id);
+function ensureFlowWebviewByKey(runnerKey, partition) {
+  if (flowWebviewMap.has(runnerKey)) {
+    return flowWebviewMap.get(runnerKey);
   }
   const flowUrl = (state?.flowBridge?.flowUrl || 'https://labs.google/fx/tools/flow').trim() || 'https://labs.google/fx/tools/flow';
-  const partition = getFlowPartition(account.id);
   const wv = document.createElement('webview');
   wv.setAttribute('src', flowUrl);
   wv.setAttribute('partition', partition);
   wv.setAttribute('allowpopups', 'true');
 
-  const entry = { el: wv, ready: false, id: account.id, partition };
-  flowWebviewMap.set(account.id, entry);
+  const entry = { el: wv, ready: false, id: runnerKey, partition };
+  flowWebviewMap.set(runnerKey, entry);
   webviewPoolEl.appendChild(wv);
 
   wv.addEventListener('did-finish-load', () => {
@@ -5698,39 +5761,230 @@ function ensureFlowWebview(account) {
   return entry;
 }
 
-function openMemberFlowModal(account) {
-  activeFlowAccount = account;
-  flowModalTitle.textContent = `🌊 ${account.name} · 专属 Google Flow 工作台（生图 / 视频）`;
-  flowModalPartition.textContent = `独立会话: ${getFlowPartition(account.id)}`;
+function ensureFlowWebview(account) {
+  return ensureFlowWebviewByKey(account.id, getFlowPartition(account.id));
+}
+
+function openFlowModalForRunner({ runnerKey, partition, title, memberAccount = null }) {
+  activeFlowAccount = memberAccount;
+  activeFlowRunnerKey = runnerKey;
+  activeFlowPartition = partition;
+  activeFlowLabel = title;
+
+  flowModalTitle.textContent = title;
+  flowModalPartition.textContent = `独立会话: ${partition}`;
   flowStatusBadge.textContent = '独立本地会话';
   flowTestPromptInput.value = '';
 
-  const entry = ensureFlowWebview(account);
+  const entry = ensureFlowWebviewByKey(runnerKey, partition);
   flowWebviewHost.innerHTML = '';
   flowWebviewHost.appendChild(entry.el);
   flowModal.classList.remove('hidden');
 }
 
+function openMemberFlowModal(account) {
+  openFlowModalForRunner({
+    runnerKey: account.id,
+    partition: getFlowPartition(account.id),
+    title: `🌊 ${account.name} · 专属 Google Flow 工作台（生图 / 视频）`,
+    memberAccount: account
+  });
+}
+
 function closeMemberFlowModal() {
-  if (activeFlowAccount) {
-    const entry = flowWebviewMap.get(activeFlowAccount.id);
+  if (activeFlowRunnerKey) {
+    const entry = flowWebviewMap.get(activeFlowRunnerKey);
     if (entry && entry.el) webviewPoolEl.appendChild(entry.el);
   }
   activeFlowAccount = null;
+  activeFlowRunnerKey = null;
+  activeFlowPartition = '';
   flowModal.classList.add('hidden');
 }
 
 flowCloseBtn.addEventListener('click', closeMemberFlowModal);
 flowReloadBtn.addEventListener('click', () => {
-  if (!activeFlowAccount) return;
-  const entry = flowWebviewMap.get(activeFlowAccount.id);
+  if (!activeFlowRunnerKey) return;
+  const entry = flowWebviewMap.get(activeFlowRunnerKey);
   if (entry && entry.el) entry.el.reload();
 });
 flowCookieBtn.addEventListener('click', () => {
-  if (!activeFlowAccount) return;
-  const entry = ensureFlowWebview(activeFlowAccount);
-  openCookieImportModal(`${activeFlowAccount.name} · Google Flow`, getFlowPartition(activeFlowAccount.id), entry.el);
+  if (!activeFlowRunnerKey || !activeFlowPartition) return;
+  const entry = ensureFlowWebviewByKey(activeFlowRunnerKey, activeFlowPartition);
+  openCookieImportModal(activeFlowLabel || 'Google Flow', activeFlowPartition, entry.el);
 });
+
+// 切换 Flow 账号分类时推荐默认冷却时长（免费号 24h，Pro/Ultra 3h）
+flowPoolNewCategorySelect.addEventListener('change', () => {
+  const cat = flowPoolNewCategorySelect.value;
+  if (cat === 'Pro号' || cat === 'Ultra号') {
+    flowPoolNewCooldownInput.value = '3';
+  } else {
+    flowPoolNewCooldownInput.value = '24';
+  }
+});
+
+function renderFlowPoolList() {
+  const pool = state?.flowBridge?.pool || [];
+  const now = Date.now();
+  if (pool.length === 0) {
+    flowPoolList.innerHTML = `<div class="muted">暂无 Flow 共享池账号，可在下方单条添加或点「📊 批量导入号池」。</div>`;
+    return;
+  }
+  flowPoolList.innerHTML = '';
+  pool.forEach((p) => {
+    if (!p.category) p.category = '免费号';
+    if (!Number.isFinite(Number(p.cooldownHours)) || Number(p.cooldownHours) <= 0) p.cooldownHours = 24;
+
+    const inCooldown = p.cooldownUntil && p.cooldownUntil > now;
+    if (!inCooldown && p.status === 'cooldown') {
+      p.status = 'available';
+      p.cooldownUntil = 0;
+    }
+    const isBusy = flowPoolBusyIds.has(p.id);
+    const statusText = isBusy
+      ? '🌊 生成中'
+      : inCooldown
+        ? `⏳ 冷却 (${formatRemainingCooldown(p.cooldownUntil - now)})`
+        : p.status === 'auth_needed'
+          ? '⚠️ 需验证/登录'
+          : '✅ 可用';
+
+    const row = document.createElement('div');
+    row.className = 'pool-item-row';
+    const catCls = getPoolCatBadgeClass(p.category);
+    row.innerHTML = `
+      <div class="pool-item-info">
+        <span class="pool-cat-badge ${catCls}">${escapeHtml(p.category)}</span>
+        <strong class="pool-name-txt" title="点击「改名」可修改备注">${escapeHtml(p.name)}</strong>
+        <span class="badge">${escapeHtml(statusText)}</span>
+        <span class="muted">已出 ${Number(p.usedCount || 0)} 次</span>
+        <label class="pool-cooldown-edit" title="该账号额度耗尽后的冷却小时数">
+          <span>冷却</span>
+          <input type="number" class="pool-inline-num pool-cd-input" min="0.5" max="168" step="0.5" value="${escapeHtml(p.cooldownHours)}" />
+          <span>h</span>
+        </label>
+        <select class="pool-inline-select pool-cat-select" title="修改账号分类">
+          <option value="免费号" ${p.category === '免费号' ? 'selected' : ''}>免费号</option>
+          <option value="Pro号" ${p.category === 'Pro号' ? 'selected' : ''}>Pro号</option>
+          <option value="Ultra号" ${p.category === 'Ultra号' ? 'selected' : ''}>Ultra号</option>
+          <option value="其他" ${!['免费号', 'Pro号', 'Ultra号'].includes(p.category) ? 'selected' : ''}>其他</option>
+        </select>
+      </div>
+      <div class="pool-item-actions">
+        <button type="button" class="btn-secondary xs-btn pool-open-btn">打开窗口</button>
+        ${inCooldown || p.status === 'auth_needed' ? '<button type="button" class="btn-ghost xs-btn pool-reset-btn">恢复可用</button>' : ''}
+        <button type="button" class="btn-ghost xs-btn pool-rename-btn">改名</button>
+        <button type="button" class="btn-danger xs-btn pool-del-btn">删除</button>
+      </div>
+    `;
+
+    row.querySelector('.pool-cd-input').addEventListener('change', async (e) => {
+      const val = Math.max(0.5, Math.min(168, parseFloat(e.target.value) || 24));
+      e.target.value = String(val);
+      p.cooldownHours = val;
+      await persist();
+      showToast(`已将 Flow 号「${p.name}」冷却时长设为 ${val} 小时`);
+    });
+
+    row.querySelector('.pool-cat-select').addEventListener('change', async (e) => {
+      p.category = e.target.value;
+      await persist();
+      renderFlowPoolList();
+      showToast(`已将 Flow 号「${p.name}」分类修改为「${p.category}」`);
+    });
+
+    row.querySelector('.pool-rename-btn').addEventListener('click', async () => {
+      const nextName = prompt('请输入新的账号备注名称：', p.name);
+      if (nextName && nextName.trim()) {
+        p.name = nextName.trim();
+        await persist();
+        renderFlowPoolList();
+      }
+    });
+
+    row.querySelector('.pool-open-btn').addEventListener('click', () => {
+      bridgeModal.classList.add('hidden');
+      openFlowModalForRunner({
+        runnerKey: `flow_pool_${p.id}`,
+        partition: getFlowPoolPartition(p.id),
+        title: `🌊 Flow 共享号池 · [${p.category}] ${p.name}`,
+        memberAccount: null
+      });
+    });
+
+    const resetBtn = row.querySelector('.pool-reset-btn');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async () => {
+        p.status = 'available';
+        p.cooldownUntil = 0;
+        await persist();
+        renderFlowPoolList();
+        showToast(`已将 Flow 共享号「${p.name}」恢复为可用状态`);
+      });
+    }
+
+    row.querySelector('.pool-del-btn').addEventListener('click', async () => {
+      const entry = flowWebviewMap.get(`flow_pool_${p.id}`);
+      if (entry && entry.el && entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+      flowWebviewMap.delete(`flow_pool_${p.id}`);
+      state.flowBridge.pool = state.flowBridge.pool.filter((x) => x.id !== p.id);
+      await persist();
+      renderFlowPoolList();
+      showToast(`已移除 Flow 共享号「${p.name}」`);
+    });
+
+    flowPoolList.appendChild(row);
+  });
+}
+
+flowPoolAddBtn.addEventListener('click', async () => {
+  const category = flowPoolNewCategorySelect.value || '免费号';
+  const defaultCd = category === 'Pro号' || category === 'Ultra号' ? 3 : 24;
+  const cooldownHours = Math.max(0.5, Math.min(168, parseFloat(flowPoolNewCooldownInput.value) || defaultCd));
+  const name =
+    flowPoolNewNameInput.value.trim() ||
+    `Flow-${String((state.flowBridge.pool || []).length + 1).padStart(2, '0')}`;
+  const cookieRaw = flowPoolNewCookieInput.value.trim();
+  const id = `fp${Date.now()}`;
+  const newAcc = { id, name, category, cooldownHours, status: 'available', cooldownUntil: 0, usedCount: 0 };
+
+  state.flowBridge.pool = state.flowBridge.pool || [];
+  state.flowBridge.pool.push(newAcc);
+
+  let msg = `已添加 Flow 共享号「${name}」（${category} · 冷却 ${cooldownHours}h）`;
+  if (cookieRaw) {
+    const res = await window.deskAPI.importCookiesJson({
+      partitionName: getFlowPoolPartition(id),
+      cookiesJson: cookieRaw
+    });
+    msg =
+      res && res.ok
+        ? `✅ 已添加 Flow 号「${name}」（${category} · ${cooldownHours}h）并导入 Cookie`
+        : `已添加 Flow 号「${name}」，但 Cookie 导入失败：${res?.message || ''}`;
+  }
+
+  flowPoolNewNameInput.value = '';
+  flowPoolNewCookieInput.value = '';
+  await persist();
+  renderFlowPoolList();
+  showToast(msg, 3800);
+});
+
+function pickAvailableFlowPoolAccount(excludeIds = new Set()) {
+  const pool = state?.flowBridge?.pool || [];
+  const now = Date.now();
+  const avail = pool
+    .filter((p) => {
+      if (excludeIds.has(p.id)) return false;
+      if (flowPoolBusyIds.has(p.id)) return false;
+      if (p.status === 'auth_needed') return false;
+      if (p.cooldownUntil && p.cooldownUntil > now) return false;
+      return true;
+    })
+    .sort((a, b) => Number(a.usedCount || 0) - Number(b.usedCount || 0));
+  return avail[0] || null;
+}
 
 // Tab 切换：ChatGPT 生图 vs Google Flow 生图/视频
 tabBridgeGpt.addEventListener('click', () => {
@@ -5758,11 +6012,12 @@ flowSelectFolderBtn.addEventListener('click', async () => {
 async function sendFlowPromptInPage(promptText) {
   try {
     const bodyText = (document.body && document.body.innerText) || '';
+    const lowerBody = bodyText.toLowerCase();
     if (
-      (bodyText.includes('Sign in') && !document.querySelector('textarea, [contenteditable="true"]')) ||
+      (lowerBody.includes('sign in') && !document.querySelector('textarea, [contenteditable="true"]')) ||
       (bodyText.includes('登录') && !document.querySelector('textarea, [contenteditable="true"]'))
     ) {
-      return { ok: false, reason: 'Google Flow 尚未登录（请点顶部 🍪 导入 Cookie 或在窗口中登录 Google 账号）' };
+      return { ok: false, isAuthError: true, reason: 'Google Flow 尚未登录（请点顶部 🍪 导入 Cookie 或在窗口中登录 Google 账号）' };
     }
 
     const collectInputs = () =>
@@ -5781,7 +6036,7 @@ async function sendFlowPromptInPage(promptText) {
       await new Promise((r) => setTimeout(r, 400));
     }
     if (inputs.length === 0) {
-      return { ok: false, reason: '未找到 Google Flow 提示词输入框（请确认已进入项目编辑界面）' };
+      return { ok: false, isAuthError: true, reason: '未找到 Google Flow 提示词输入框（请确认已登录并进入项目界面）' };
     }
 
     // 记录发送前已有的图片与视频 URL，避免抓到旧素材
@@ -5857,11 +6112,26 @@ async function sendFlowPromptInPage(promptText) {
   }
 }
 
-// 页面内脚本：巡检 Google Flow 最新生成的图片或视频
+// 页面内脚本：巡检 Google Flow 最新生成的图片或视频（含限流/点数不足检测）
 async function inspectFlowLatestMediaInPage(mediaType, beforeMediaList) {
   try {
     const beforeSet = new Set(Array.isArray(beforeMediaList) ? beforeMediaList : []);
     const bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
+    if (
+      bodyText.includes('quota exceeded') ||
+      bodyText.includes('rate limit') ||
+      bodyText.includes('too many requests') ||
+      bodyText.includes('not enough credits') ||
+      bodyText.includes('insufficient credits') ||
+      bodyText.includes('out of credits') ||
+      bodyText.includes('limit reached') ||
+      bodyText.includes('额度已用完') ||
+      bodyText.includes('点数不足') ||
+      bodyText.includes('配额已满') ||
+      bodyText.includes('请求过多')
+    ) {
+      return { status: 'error', isQuotaError: true, reason: 'Google Flow 账号点数不足或触发限流' };
+    }
     if (
       bodyText.includes('something went wrong') ||
       bodyText.includes('unable to generate') ||
@@ -5937,7 +6207,7 @@ async function inspectFlowLatestMediaInPage(mediaType, beforeMediaList) {
   }
 }
 
-async function executeFlowBridge(account, mediaType, promptText, filename) {
+async function executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds = new Set()) {
   const saveDir = getEffectiveFlowSaveDir();
   if (!saveDir) {
     appendBridgeLog(`⚠️ [${account.name}] Google Flow 未设置本地保存目录，请先在「🎨 生图/Flow桥接」中配置`);
@@ -5945,7 +6215,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
     return false;
   }
 
-  if (flowBusyAccounts.has(account.id)) {
+  if (excludedPoolIds.size === 0 && flowBusyAccounts.has(account.id)) {
     appendBridgeLog(`⏳ [${account.name}] 当前已有 Google Flow 任务正在生成中，请稍候...`);
     showToast(`⏳ [${account.name}] Google Flow 正在生成上一项，请稍候`);
     return false;
@@ -5953,6 +6223,30 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
 
   flowBusyAccounts.add(account.id);
   const fCfg = state.flowBridge || {};
+
+  let selectedFlowPoolAcc = null;
+  let runnerKey = account.id;
+  let runnerPartition = getFlowPartition(account.id);
+  let runnerLabel = account.name;
+
+  const usePool = Boolean(fCfg.useSharedPool) && Array.isArray(fCfg.pool) && fCfg.pool.length > 0;
+  if (usePool) {
+    selectedFlowPoolAcc = pickAvailableFlowPoolAccount(excludedPoolIds);
+    if (!selectedFlowPoolAcc) {
+      flowBusyAccounts.delete(account.id);
+      const errMsg = 'Google Flow 共享号池暂无可用账号（全部在冷却或需验证），请补充新号或恢复冷却';
+      appendBridgeLog(`❌ [${account.name}] ${errMsg}`);
+      bumpDailyStat('imgFail');
+      triggerSystemAlert(`❌ Flow 号池不可用 [${account.name}]`, errMsg, true);
+      showToast(`❌ ${errMsg}`, 4500);
+      return false;
+    }
+    flowPoolBusyIds.add(selectedFlowPoolAcc.id);
+    runnerKey = `flow_pool_${selectedFlowPoolAcc.id}`;
+    runnerPartition = getFlowPoolPartition(selectedFlowPoolAcc.id);
+    runnerLabel = `${account.name}→Flow号池:${selectedFlowPoolAcc.name}`;
+  }
+
   const isVideo = mediaType === 'video';
   const mediaLabel = isVideo ? '视频' : '图片';
   const defaultExt = isVideo ? '.mp4' : '.png';
@@ -5961,11 +6255,13 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
     safeFile += defaultExt;
   }
 
-  appendBridgeLog(`🌊 [${account.name}] 启动 Google Flow ${mediaLabel}任务：${safeFile}`);
-  showToast(`🌊 [${account.name}] 正在后台通过 Google Flow 生成${mediaLabel}...`);
+  appendBridgeLog(`🌊 [${runnerLabel}] 启动 Google Flow ${mediaLabel}任务：${safeFile}`);
+  showToast(`🌊 [${runnerLabel}] 正在后台通过 Google Flow 生成${mediaLabel}...`);
+
+  let needFailoverRetry = false;
 
   try {
-    const entry = ensureFlowWebview(account);
+    const entry = ensureFlowWebviewByKey(runnerKey, runnerPartition);
     if (!entry.ready) {
       await new Promise((resolve) => {
         const t = setTimeout(resolve, 7500);
@@ -5984,28 +6280,52 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
     const sendRes = await entry.el.executeJavaScript(sendCode, true);
     if (!sendRes || !sendRes.ok) {
       const errMsg = sendRes?.reason || '发送提示词到 Google Flow 失败';
-      appendBridgeLog(`❌ [${account.name}] Flow 发送失败：${errMsg}`);
+      if (selectedFlowPoolAcc && sendRes?.isAuthError) {
+        selectedFlowPoolAcc.status = 'auth_needed';
+        await persist();
+        renderFlowPoolList();
+        excludedPoolIds.add(selectedFlowPoolAcc.id);
+        appendBridgeLog(`⚠️ [${runnerLabel}] ${errMsg}，自动尝试切换下一个 Flow 共享号...`);
+        needFailoverRetry = true;
+        return false;
+      }
+      appendBridgeLog(`❌ [${runnerLabel}] Flow 发送失败：${errMsg}`);
       bumpDailyStat('imgFail');
       triggerSystemAlert(`❌ Google Flow 失败 [${account.name}]`, errMsg, true);
       showToast(`❌ [${account.name}] ${errMsg}`, 4500);
       return false;
     }
 
-    appendBridgeLog(`⏳ [${account.name}] 已提交到 Google Flow，等待${mediaLabel}渲染完成...`);
+    appendBridgeLog(`⏳ [${runnerLabel}] 已提交到 Google Flow，等待${mediaLabel}渲染完成...`);
     const beforeMedia = sendRes.beforeMedia || [];
 
-    // 视频生成较慢，最多巡检约 240 秒；图片约 150 秒
     const maxSteps = isVideo ? 80 : 50;
     let foundResult = null;
     for (let step = 0; step < maxSteps; step += 1) {
       await new Promise((r) => setTimeout(r, 3000));
       try {
-        const curEntry = flowWebviewMap.get(account.id);
+        const curEntry = flowWebviewMap.get(runnerKey);
         if (!curEntry || !curEntry.el) continue;
         const pollCode = `(${inspectFlowLatestMediaInPage.toString()})(${JSON.stringify(mediaType)}, ${JSON.stringify(beforeMedia)})`;
         const pollRes = await curEntry.el.executeJavaScript(pollCode, true);
         if (pollRes && pollRes.status === 'error') {
-          appendBridgeLog(`❌ [${account.name}] ${pollRes.reason}`);
+          if (selectedFlowPoolAcc && (pollRes.isQuotaError || pollRes.isAuthError)) {
+            if (pollRes.isQuotaError) {
+              const cdHours = Math.max(0.5, Number(selectedFlowPoolAcc.cooldownHours ?? 24));
+              selectedFlowPoolAcc.status = 'cooldown';
+              selectedFlowPoolAcc.cooldownUntil = Date.now() + cdHours * 60 * 60 * 1000;
+              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，自动进入 ${cdHours} 小时冷却并切换下一个可用 Flow 号重试...`);
+            } else {
+              selectedFlowPoolAcc.status = 'auth_needed';
+              appendBridgeLog(`🔄 [${runnerLabel}] ${pollRes.reason}，标记为需验证并切换下一个可用 Flow 号重试...`);
+            }
+            await persist();
+            renderFlowPoolList();
+            excludedPoolIds.add(selectedFlowPoolAcc.id);
+            needFailoverRetry = true;
+            return false;
+          }
+          appendBridgeLog(`❌ [${runnerLabel}] ${pollRes.reason}`);
           bumpDailyStat('imgFail');
           triggerSystemAlert(`❌ Google Flow 异常 [${account.name}]`, pollRes.reason, true);
           showToast(`❌ [${account.name}] ${pollRes.reason}`, 4500);
@@ -6021,7 +6341,7 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
     }
 
     if (!foundResult) {
-      appendBridgeLog(`❌ [${account.name}] Google Flow 等待${mediaLabel}超时，可点「🌊 Flow」手动点顶部抓取按钮保存`);
+      appendBridgeLog(`❌ [${runnerLabel}] Google Flow 等待${mediaLabel}超时，可点「🌊 Flow」手动点顶部抓取按钮保存`);
       bumpDailyStat('imgFail');
       triggerSystemAlert(`⏳ Google Flow 超时 [${account.name}]`, `${safeFile} 等待超时`, true);
       showToast(`⏳ [${account.name}] Google Flow 等待超时，可点开 🌊 Flow 手动抓取`, 4500);
@@ -6038,19 +6358,25 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
       filename: safeFile,
       imageUrl: foundResult.mediaUrl || '',
       dataUrl: foundResult.dataUrl || '',
-      partitionName: getFlowPartition(account.id)
+      partitionName: runnerPartition
     });
 
     if (!saveRes || !saveRes.ok) {
-      appendBridgeLog(`❌ [${account.name}] Flow ${mediaLabel}保存失败：${saveRes?.message || '未知错误'}`);
+      appendBridgeLog(`❌ [${runnerLabel}] Flow ${mediaLabel}保存失败：${saveRes?.message || '未知错误'}`);
       bumpDailyStat('imgFail');
       showToast(`❌ 保存失败：${saveRes?.message || '未知错误'}`, 4500);
       return false;
     }
 
+    if (selectedFlowPoolAcc) {
+      selectedFlowPoolAcc.usedCount = Number(selectedFlowPoolAcc.usedCount || 0) + 1;
+      await persist();
+      renderFlowPoolList();
+    }
+
     bumpDailyStat('imgSuccess');
     const kb = saveRes.bytes ? ` (${Math.round(saveRes.bytes / 1024)} KB)` : '';
-    appendBridgeLog(`✅ [${account.name}] Google Flow ${mediaLabel}已静默保存${kb}：${saveRes.filePath}`);
+    appendBridgeLog(`✅ [${runnerLabel}] Google Flow ${mediaLabel}已静默保存${kb}：${saveRes.filePath}`);
     showToast(`✅ [${account.name}] Flow ${mediaLabel}已保存：${saveRes.relativePath || saveRes.filename}`, 4200);
 
     if (fCfg.autoReplyMuse !== false) {
@@ -6073,22 +6399,28 @@ async function executeFlowBridge(account, mediaType, promptText, filename) {
     }
     return true;
   } catch (err) {
-    appendBridgeLog(`❌ [${account.name}] Google Flow 桥接异常：${err.message || err}`);
+    appendBridgeLog(`❌ [${runnerLabel}] Google Flow 桥接异常：${err.message || err}`);
     bumpDailyStat('imgFail');
     return false;
   } finally {
+    if (selectedFlowPoolAcc) flowPoolBusyIds.delete(selectedFlowPoolAcc.id);
     flowBusyAccounts.delete(account.id);
+    if (needFailoverRetry) {
+      setTimeout(() => {
+        executeFlowBridge(account, mediaType, promptText, filename, excludedPoolIds);
+      }, 1000);
+    }
   }
 }
 
 async function grabCurrentFlowMediaManually(mediaType) {
-  if (!activeFlowAccount) return;
+  if (!activeFlowRunnerKey || !activeFlowPartition) return;
   const saveDir = getEffectiveFlowSaveDir();
   if (!saveDir) {
     showToast('请先在「🎨 生图/Flow桥接」设置本地保存目录', 3600);
     return;
   }
-  const entry = flowWebviewMap.get(activeFlowAccount.id);
+  const entry = flowWebviewMap.get(activeFlowRunnerKey);
   if (!entry || !entry.el) return;
   const isVideo = mediaType === 'video';
   const mediaLabel = isVideo ? '视频' : '图片';
@@ -6103,11 +6435,17 @@ async function grabCurrentFlowMediaManually(mediaType) {
     }
     const rawInput = flowTestPromptInput.value.trim();
     const parts = rawInput.split(/[|｜]/);
-    let filename = (parts[1] || '').trim() || `${activeFlowAccount.name}_flow_${Date.now()}${ext}`;
+    const baseName = activeFlowAccount ? activeFlowAccount.name : 'flow_pool';
+    let filename = (parts[1] || '').trim() || `${baseName}_flow_${Date.now()}${ext}`;
     if (!/\.(png|jpg|jpeg|webp|mp4|webm|mov)$/i.test(filename)) filename += ext;
 
     const fCfg = state.flowBridge || {};
-    const subPath = fCfg.autoSubfolderByDateGroup ? `${getTodayKey()}/${getGroupName(activeFlowAccount.groupId)}` : '';
+    const subPath =
+      fCfg.autoSubfolderByDateGroup && activeFlowAccount
+        ? `${getTodayKey()}/${getGroupName(activeFlowAccount.groupId)}`
+        : fCfg.autoSubfolderByDateGroup
+          ? getTodayKey()
+          : '';
 
     const saveRes = await window.deskAPI.saveChatGptImage({
       saveDir,
@@ -6115,10 +6453,10 @@ async function grabCurrentFlowMediaManually(mediaType) {
       filename,
       imageUrl: res.mediaUrl || '',
       dataUrl: res.dataUrl || '',
-      partitionName: getFlowPartition(activeFlowAccount.id)
+      partitionName: activeFlowPartition
     });
     if (saveRes && saveRes.ok) {
-      appendBridgeLog(`✅ [${activeFlowAccount.name}] 手动抓取 Flow ${mediaLabel}成功：${saveRes.filePath}`);
+      appendBridgeLog(`✅ [${activeFlowLabel}] 手动抓取 Flow ${mediaLabel}成功：${saveRes.filePath}`);
       showToast(`✅ 已保存 Flow ${mediaLabel}：${saveRes.relativePath || saveRes.filename}`, 3600);
     } else {
       showToast(saveRes?.message || '保存失败', 4000);
@@ -6132,7 +6470,11 @@ flowGrabImageBtn.addEventListener('click', () => grabCurrentFlowMediaManually('i
 flowGrabVideoBtn.addEventListener('click', () => grabCurrentFlowMediaManually('video'));
 
 flowTestRunBtn.addEventListener('click', async () => {
-  if (!activeFlowAccount) return;
+  const targetAcc = activeFlowAccount || state.accounts[0];
+  if (!targetAcc) {
+    showToast('请先添加至少一个组员');
+    return;
+  }
   const raw = flowTestPromptInput.value.trim();
   if (!raw) {
     showToast('请输入提示词，格式：提示词 | 文件名(.png 或 .mp4)');
@@ -6142,8 +6484,8 @@ flowTestRunBtn.addEventListener('click', async () => {
   const ext = mediaType === 'video' ? '.mp4' : '.png';
   const parts = raw.split(/[|｜]/);
   const promptText = (parts[0] || '').trim();
-  const filename = (parts[1] || '').trim() || `${activeFlowAccount.name}_flow_${Date.now()}${ext}`;
-  await executeFlowBridge(activeFlowAccount, mediaType, promptText, filename);
+  const filename = (parts[1] || '').trim() || `${targetAcc.name}_flow_${Date.now()}${ext}`;
+  await executeFlowBridge(targetAcc, mediaType, promptText, filename);
 });
 
 flowTestPromptInput.addEventListener('keydown', (e) => {
