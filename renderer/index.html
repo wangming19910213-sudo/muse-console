@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Muse 多账号指挥台 v0.15.4</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <!-- 柔和雪花飘落层（仅在开启雪花时显示少量微雪，不干扰操作） -->
+  <div id="snowLayer" class="snow-layer hidden" aria-hidden="true"></div>
+
+  <!-- 精致角落装饰（默认右上角小巧挂件，不挡按钮） -->
+  <div id="cornerDecorLayer" class="corner-decor top-right" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- 左侧导航与分组栏 -->
+    <aside class="sidebar">
+      <div class="brand-bar">
+        <div class="brand-logo">M</div>
+        <div class="brand-text">
+          <div class="brand-title">Muse 指挥台</div>
+          <div class="brand-sub">v0.15.4 · 置顶与最新排序</div>
+        </div>
+      </div>
+
+      <!-- 活跃会话与按需唤醒控制 -->
+      <div class="resource-box">
+        <div class="resource-row">
+          <span>活跃会话</span>
+          <strong id="activeSessionCounter">0 / 20</strong>
+        </div>
+        <div class="resource-row">
+          <label for="maxActiveInput">同时唤醒上限</label>
+          <input id="maxActiveInput" type="number" min="1" max="30" value="20" class="mini-num-input" />
+        </div>
+        <div class="resource-row">
+          <label for="autoSleepMinsInput">空闲自动休眠(分)</label>
+          <input id="autoSleepMinsInput" type="number" min="0" max="120" value="15" class="mini-num-input" title="0 表示永不自动休眠" />
+        </div>
+        <div class="resource-actions">
+          <button id="wakeCurrentGroupBtn" type="button" class="btn-secondary xs-btn">⚡ 唤醒当前组</button>
+          <button id="sleepAllBtn" type="button" class="btn-ghost xs-btn">💤 全部休眠</button>
+        </div>
+        <button id="clearCacheBtn" type="button" class="btn-ghost xs-btn full-btn" title="仅清理网页图片/脚本缓存释放硬盘空间，绝对保留所有账号 Cookie 登录态">🧹 清理网页缓存（不掉登录）</button>
+      </div>
+
+      <!-- 双核心视图 -->
+      <div class="nav-section">
+        <div class="section-label">核心界面</div>
+        <button id="navCommanderBtn" type="button" class="nav-btn active">
+          <span>🎯 总指挥中心</span>
+        </button>
+        <button id="navLeaderBtn" type="button" class="nav-btn">
+          <span>👑 组长 Muse（AI 统筹）</span>
+        </button>
+      </div>
+
+      <div class="sidebar-header">
+        <h2>用途分组</h2>
+        <span class="sidebar-hint">可拖入组员 · 右键改名</span>
+      </div>
+
+      <div id="groupList" class="group-list"></div>
+
+      <div class="sidebar-footer">
+        <input id="newGroupInput" type="text" placeholder="新分组名称（如：剪辑组）" />
+        <button id="addGroupBtn" type="button" class="btn-secondary">+ 添加分组</button>
+      </div>
+    </aside>
+
+    <!-- 右侧主区 -->
+    <main class="main-area">
+      <!-- 视图 1：总指挥中心 -->
+      <section id="viewCommander" class="view-pane">
+        <header class="topbar has-garland">
+          <div id="topGarlandOverlay" class="top-garland-overlay" aria-hidden="true"></div>
+          <div class="topbar-left">
+            <h1 id="currentGroupTitle">🎯 总指挥中心 · 全部组员</h1>
+            <span id="accountCount" class="muted"></span>
+          </div>
+          <div class="topbar-actions">
+            <button id="keepAwakeBtn" type="button" class="btn-ghost keep-awake-btn" title="开启后防止电脑锁屏休眠，保障后台轮询与自动生图不中断">☕ 防休眠: 关</button>
+            <button id="modeToggleBtn" type="button" class="btn-ghost" title="切换黑天 / 白天底色">🌙 黑天模式</button>
+            <button id="openThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
+            <button id="openBridgeBtn" type="button" class="btn-ghost" title="本地 ChatGPT 自动生图桥接设置">🎨 生图桥接</button>
+            <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
+            <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
+            <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
+            <button id="openBackupBtn" type="button" class="btn-ghost">💾 备份</button>
+            <button id="openTableImportBtn" type="button" class="btn-ghost" title="从表格批量导入组员与 Muse Cookie">📊 表格导入</button>
+            <button id="batchImportChromeBtn" type="button" class="btn-ghost">📥 Chrome名单</button>
+            <button id="syncAllBtn" type="button" class="btn-ghost">⟳ 同步已唤醒</button>
+            <input id="newAccountName" type="text" placeholder="新组员（如：A4）" style="width: 108px;" />
+            <select id="newAccountGroup"></select>
+            <button id="addAccountBtn" type="button" class="btn-primary">+ 添加组员</button>
+          </div>
+        </header>
+
+        <div class="commander-body">
+          <!-- 📊 今日产出与异常迷你看板 -->
+          <div id="miniDashboardBar" class="mini-dashboard-bar">
+            <div class="dash-metrics-group">
+              <div class="dash-metric">
+                <span class="dash-label">🎨 今日生图</span>
+                <strong id="dashImgStats">成功 0 / 失败 0</strong>
+              </div>
+              <div class="dash-metric">
+                <span class="dash-label">📥 生图排队</span>
+                <strong id="dashQueueCount">0 张</strong>
+              </div>
+              <div class="dash-metric">
+                <span class="dash-label">🛡️ 审批/拦截</span>
+                <strong id="dashApproverStats">0 / 0</strong>
+              </div>
+            </div>
+            <div class="dash-stalled-wrap">
+              <span class="dash-label">⚠️ 异常 / 超30分未动静：</span>
+              <div id="dashStalledList" class="dash-stalled-list">
+                <span class="muted">全部正常</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 顶部调度下发栏 -->
+          <div class="panel-card">
+            <div class="panel-title-row">
+              <strong>📡 指挥调度 · 批量/定向下发</strong>
+              <div class="scope-tabs">
+                <button type="button" class="scope-tab active" data-scope="all">全部组员</button>
+                <button type="button" class="scope-tab" data-scope="group">按分组</button>
+                <button type="button" class="scope-tab" data-scope="individual">指定个人</button>
+              </div>
+            </div>
+
+            <div id="cmdGroupPicker" class="picker-row hidden">
+              <span class="muted">选择目标分组：</span>
+              <select id="cmdTargetGroupSelect"></select>
+            </div>
+
+            <div id="cmdMemberPicker" class="member-chips hidden"></div>
+
+            <div class="dispatch-presets-bar">
+              <span class="muted">⚡ 快捷预设：</span>
+              <div id="cmdPresetPills" class="cmd-preset-pills"></div>
+              <button id="cmdAddPresetBtn" type="button" class="btn-ghost xs-btn">+ 新增预设</button>
+            </div>
+
+            <div class="dispatch-input-row">
+              <textarea id="cmdMessageInput" rows="2" placeholder="输入要下发给选中组员的任务或指令...（Ctrl+Enter / Command+Enter 快速发送）"></textarea>
+              <div class="btn-overlay-wrap">
+                <span id="btnCornerOverlay" class="btn-corner-overlay" aria-hidden="true"></span>
+                <button id="cmdSendBtn" type="button" class="btn-primary dispatch-btn">发送指令</button>
+              </div>
+            </div>
+
+            <div id="cmdDispatchLog" class="dispatch-log hidden"></div>
+            <div id="cmdRetryWrap" class="retry-wrap hidden">
+              <button id="cmdRetryFailedBtn" type="button" class="btn-secondary xs-btn">🔁 重发失败项</button>
+            </div>
+          </div>
+
+          <!-- 实时组员动态 + 自动最新排序开关 + 搜索过滤 -->
+          <div class="section-bar">
+            <div class="title-with-toggle">
+              <strong>实时组员动态</strong>
+              <label class="switch-label xs-switch">
+                <input id="autoSortLatestToggle" type="checkbox" checked />
+                <span>最新消息自动排前</span>
+              </label>
+            </div>
+            <div class="filter-toolbar">
+              <div class="search-perch-wrap">
+                <div id="searchPerchOverlay" class="search-perch-overlay" aria-hidden="true"></div>
+                <input id="memberSearchInput" type="text" placeholder="🔍 搜索组员名或消息..." class="search-input" />
+              </div>
+              <div class="filter-pills">
+                <button type="button" class="filter-pill active" data-filter="all">全部</button>
+                <button type="button" class="filter-pill" data-filter="pinned">📌 已置顶</button>
+                <button type="button" class="filter-pill" data-filter="unread">🔴 红框新消息</button>
+                <button type="button" class="filter-pill" data-filter="awake">⚡ 已唤醒</button>
+                <button type="button" class="filter-pill" data-filter="need-login">⚠️ 未登录</button>
+              </div>
+              <span id="cmdOnlineSummary" class="muted"></span>
+            </div>
+          </div>
+
+          <!-- 最上方：已置顶区域（含组长 Muse 与固定置顶的组员） -->
+          <div id="pinnedSectionWrap" class="pinned-section hidden">
+            <div class="pinned-label">📌 已固定置顶（组长 / 重点组员）</div>
+            <div id="pinnedFeedList" class="row-list compact-list"></div>
+          </div>
+
+          <!-- 下方：实时组员动态列表（最新消息自动排最前） -->
+          <div id="commanderFeedList" class="row-list compact-list"></div>
+        </div>
+      </section>
+
+      <!-- 视图 2：组长 Muse（AI 统筹大脑） -->
+      <section id="viewLeader" class="view-pane hidden">
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="leader-title-line">
+              <h1>👑 组长 Muse · AI 统筹大脑</h1>
+              <span id="leaderStatusPill" class="status-pill sleeping"><span class="status-dot"></span>休眠中</span>
+            </div>
+            <span class="muted">一键日报巡检、自然语言拆任务自动派发、以及高频话术预设库</span>
+          </div>
+          <div class="topbar-actions">
+            <button id="leaderModeToggleBtn" type="button" class="btn-ghost">🌙 黑天模式</button>
+            <button id="leaderThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
+            <button id="leaderApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
+            <button id="leaderCloudSettingsBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
+            <button id="leaderWakeSleepBtn" type="button" class="btn-secondary">⚡ 唤醒组长</button>
+            <button id="leaderCookieBtn" type="button" class="btn-ghost">🍪 Cookie</button>
+            <button id="leaderReloadBtn" type="button" class="btn-ghost">⟳ 刷新</button>
+          </div>
+        </header>
+
+        <div class="leader-layout">
+          <div class="leader-webview-col">
+            <div id="leaderWebviewHost" class="webview-host leader-host">
+              <div class="sleep-placeholder">
+                <p>组长 Muse 当前处于休眠状态以节省内存</p>
+                <button id="leaderPlaceholderWakeBtn" type="button" class="btn-primary">⚡ 立即唤醒组长 Muse</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="leader-side-panel">
+            <div class="mini-card">
+              <div class="mini-card-title"><span>📊 一键日报 & 异常巡检</span></div>
+              <p class="hint-text">把今天所有组员的最新消息打包发给组长 Muse，自动总结进展、报错卡点和未汇报人员。</p>
+              <div class="btn-row">
+                <button id="leaderDailyReportBtn" type="button" class="btn-primary">📊 生成今日日报与巡检</button>
+                <button id="leaderInjectRosterBtn" type="button" class="btn-ghost">📋 同步组员名单</button>
+              </div>
+            </div>
+
+            <div class="mini-card">
+              <div class="mini-card-title">
+                <span>🤖 AI 拆任务自动派发</span>
+                <label class="switch-label">
+                  <input id="leaderAutoForwardToggle" type="checkbox" />
+                  <span>自动派发</span>
+                </label>
+              </div>
+              <p class="hint-text">
+                让组长 Muse 按 <code>@全部: 内容</code>、<code>@A组: 内容</code> 或 <code>@A1: 内容</code> 输出拆解结果，即可自动分发给对应组员。
+              </p>
+              <button id="leaderScanAiCmdBtn" type="button" class="btn-secondary full-btn">🔍 扫描组长最新回复并派发</button>
+              <div id="leaderAiCmdPreview" class="ai-preview hidden"></div>
+            </div>
+
+            <div class="mini-card">
+              <div class="mini-card-title"><span>⚡ 快捷话术 / 任务预设库（行内 ⚡ 可直接调用）</span></div>
+              <div id="templateList" class="template-list"></div>
+              <div class="template-add-box">
+                <input id="newTplTitle" type="text" placeholder="预设标题（如：催交素材）" />
+                <textarea id="newTplContent" rows="2" placeholder="预设话术正文..."></textarea>
+                <button id="addTplBtn" type="button" class="btn-secondary full-btn">+ 添加为快捷话术预设</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 后台保活 webview 池 -->
+  <div id="webviewPool" class="webview-pool" aria-hidden="true"></div>
+
+  <!-- 放大查看弹窗 -->
+  <div id="detailModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <strong id="modalTitle">组员详情</strong>
+          <span id="modalPartition" class="badge"></span>
+          <span id="captureStatusBadge" class="badge status-badge">待抓取当天消息</span>
+        </div>
+        <div class="modal-actions">
+          <button id="modalCloudBtn" type="button" class="btn-secondary">☁️ 云端/表格</button>
+          <button id="captureNowBtn" type="button" class="btn-ghost">⟳ 立即抓取</button>
+          <button id="openCookieModalBtn" type="button" class="btn-ghost">🍪 Cookie 免登录</button>
+          <button id="reloadViewBtn" type="button" class="btn-ghost">刷新</button>
+          <button id="closeModalBtn" type="button" class="btn-danger">关闭放大</button>
+        </div>
+      </div>
+
+      <div class="quick-reply-bar">
+        <input id="quickReplyInput" type="text" placeholder="输入回复内容，回车或点击直接发送到当前 Muse 窗口..." />
+        <button id="sendQuickReplyBtn" type="button" class="btn-primary">直接发送到 Muse</button>
+      </div>
+
+      <div id="webviewHost" class="webview-host"></div>
+    </div>
+  </div>
+
+  <!-- 🎨 主题、黑天/白天底色与局部角落装饰定制弹窗 -->
+  <div id="themeModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <div class="dialog-head-row">
+        <h3>🎨 黑天/白天模式 · 12 月份主题与角落装饰</h3>
+        <button id="resetThemeBtn" type="button" class="btn-ghost xs-btn">恢复默认</button>
+      </div>
+
+      <!-- 黑天 / 白天底色切换 + 局部着色开关 -->
+      <div class="mini-card">
+        <div class="mini-card-title">
+          <span>🌗 底色模式与局部着色范围</span>
+          <div class="scope-tabs">
+            <button id="btnAppearanceDark" type="button" class="scope-tab active">🌙 黑天底色</button>
+            <button id="btnAppearanceLight" type="button" class="scope-tab">☀️ 白天底色</button>
+          </div>
+        </div>
+        <label class="switch-label">
+          <input id="partialAccentToggle" type="checkbox" checked />
+          <span><b>仅局部区域随月份主题着色</b>（侧边栏/顶栏/按钮微调，主列表卡片保持清爽底色不眼花）</span>
+        </label>
+      </div>
+
+      <div id="monthThemeGrid" class="month-theme-grid"></div>
+
+      <div class="two-col-grid">
+        <div class="mini-card">
+          <div class="mini-card-title">
+            <span>🖌️ 自定义颜色微调</span>
+            <label class="switch-label">
+              <input id="customColorToggle" type="checkbox" />
+              <span>启用</span>
+            </label>
+          </div>
+          <div class="color-picker-grid">
+            <label class="color-item"><span>主背景色</span><input id="colorBgRoot" type="color" value="#0b1120" /></label>
+            <label class="color-item"><span>侧边栏色</span><input id="colorBgSidebar" type="color" value="#0f172a" /></label>
+            <label class="color-item"><span>卡片底色</span><input id="colorBgCard" type="color" value="#162036" /></label>
+            <label class="color-item"><span>主高亮色</span><input id="colorAccent" type="color" value="#6366f1" /></label>
+          </div>
+        </div>
+
+        <div class="mini-card">
+          <div class="mini-card-title">
+            <span>🎄 右上角/左下角小装饰 & 雪花</span>
+            <label class="switch-label">
+              <input id="decorEnabledToggle" type="checkbox" checked />
+              <span>显示装饰</span>
+            </label>
+          </div>
+          <div class="two-col-grid">
+            <div>
+              <label class="field-label">装饰位置</label>
+              <select id="decorPositionSelect">
+                <option value="top-right">右上角（小巧精致）</option>
+                <option value="bottom-left">左下角</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">挂件大小（36–120px）</label>
+              <input id="decorSizeInput" type="number" min="36" max="120" value="56" />
+            </div>
+          </div>
+          <div class="overlay-toggles-grid">
+            <label class="switch-label">
+              <input id="decorTopGarlandToggle" type="checkbox" checked />
+              <span>顶部融合渐变光带</span>
+            </label>
+            <label class="switch-label">
+              <input id="decorSearchPerchToggle" type="checkbox" checked />
+              <span>搜索框梦幻挂件</span>
+            </label>
+            <label class="switch-label">
+              <input id="decorBtnCornerToggle" type="checkbox" checked />
+              <span>按钮角落贴图</span>
+            </label>
+          </div>
+          <div class="two-col-grid">
+            <div>
+              <label class="field-label">✨ 氛围粒子效果</label>
+              <select id="decorParticleModeSelect">
+                <option value="snow">❄️ 柔和飘雪</option>
+                <option value="stars">✨ 梦幻星光</option>
+                <option value="bokeh">🫧 悬浮光粒子</option>
+                <option value="petals">🌸 飘落花瓣</option>
+                <option value="none">关闭粒子</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">粒子密度</label>
+              <select id="decorParticleDensitySelect">
+                <option value="low">轻柔（推荐）</option>
+                <option value="medium">适中</option>
+                <option value="high">丰富</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <label class="btn-secondary upload-btn-label">
+              🖼️ 上传自定义装饰图
+              <input id="decorUploadInput" type="file" accept="image/*" hidden />
+            </label>
+            <button id="decorClearUploadBtn" type="button" class="btn-ghost">用内置挂件</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="dialog-actions">
+        <button id="themeCloseBtn" type="button" class="btn-primary">完成并保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🛡️ 自动审批 & 💬 触发词自动跟进弹窗 -->
+  <div id="approverModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <div class="dialog-head-row">
+        <h3>🛡️ 自动审批与触发词自动跟进引擎（完整版）</h3>
+        <div class="side-tabs compact-tabs">
+          <button id="tabApApproval" type="button" class="side-tab active">🛡️ 自动审批与黑白名单</button>
+          <button id="tabApFollowUp" type="button" class="side-tab">💬 触发词自动跟进</button>
+        </div>
+      </div>
+
+      <div id="paneApApproval" class="tab-content-col">
+        <div class="approver-switches">
+          <label class="switch-label">
+            <input id="apEnabledToggle" type="checkbox" />
+            <span><b>启用自动审批引擎</b>（每 4 秒巡检已唤醒会话，点击前二次复核防误点）</span>
+          </label>
+          <div class="two-col-grid">
+            <label class="switch-label">
+              <input id="apDriveBasicToggle" type="checkbox" />
+              <span>自动审批 Google 云端基础操作（上传/重命名/移动/下载/修改）</span>
+            </label>
+            <label class="switch-label">
+              <input id="apSheetsToggle" type="checkbox" />
+              <span>自动审批 Google 表格读写与更新操作</span>
+            </label>
+          </div>
+          <div class="two-col-grid">
+            <label class="switch-label">
+              <input id="apAuthLoginToggle" type="checkbox" />
+              <span>自动审批登录/验证码授权（如 auth.openai.com）</span>
+            </label>
+            <label class="switch-label">
+              <input id="apThirdPartyToggle" type="checkbox" />
+              <span>自动审批第三方账号/应用连接（建议关闭，首次人工确认）</span>
+            </label>
+          </div>
+          <div class="two-col-grid">
+            <label class="switch-label danger-text">
+              <input id="apDeleteToggle" type="checkbox" />
+              <span>允许自动审批「删除 / 清空」高危操作（强烈建议关闭）</span>
+            </label>
+            <label class="switch-label">
+              <input id="apNotifyMuseToggle" type="checkbox" />
+              <span>黑名单拦截时向该组员 Muse 发送拦截提示</span>
+            </label>
+          </div>
+          <div class="two-col-grid">
+            <div>
+              <label class="field-label">🎯 生效范围（可指定分组或具体组员）</label>
+              <select id="apScopeSelect">
+                <option value="all">全部组员</option>
+                <option value="group">仅指定分组</option>
+                <option value="individual">仅指定个人</option>
+              </select>
+            </div>
+            <div style="display:flex;align-items:flex-end;padding-bottom:6px;">
+              <label class="switch-label">
+                <input id="apDebugLogToggle" type="checkbox" />
+                <span>调试模式：记录未命中按钮的跳过原因</span>
+              </label>
+            </div>
+          </div>
+          <div id="apScopeChipsWrap" class="member-chips hidden"></div>
+          <div>
+            <label class="field-label">🔘 自动点击按钮关键词（模糊匹配，逗号隔开，Muse 改文案时可随时补充）</label>
+            <input id="apCustomBtnKeywordsInput" type="text" placeholder="允许,同意,批准,确认,确认上传,允许上传,始终允许,继续,allow,approve,confirm" />
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div>
+            <label class="field-label">✅ 域名白名单（根域名精准匹配，每行一个）</label>
+            <textarea id="apWhitelistInput" rows="4"></textarea>
+          </div>
+          <div>
+            <label class="field-label">🚫 域名黑名单（移出黑名单保存时将二次确认，连续拦截3次自动告警）</label>
+            <textarea id="apBlacklistInput" rows="4"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div id="paneApFollowUp" class="tab-content-col hidden">
+        <div class="approver-switches">
+          <label class="switch-label">
+            <input id="fuEnabledToggle" type="checkbox" />
+            <span><b>启用触发词自动跟进</b>（人工发消息后自动重置连续计数，严格去重防重复回复）</span>
+          </label>
+          <div class="two-col-grid">
+            <div>
+              <label class="field-label">单组员连续自动回复上限（防死循环）</label>
+              <input id="fuMaxRepliesInput" type="number" min="1" max="20" value="3" />
+            </div>
+            <div>
+              <label class="field-label">🎯 生效范围（可指定分组或具体组员）</label>
+              <select id="fuScopeSelect">
+                <option value="all">全部组员</option>
+                <option value="group">仅指定分组</option>
+                <option value="individual">仅指定个人</option>
+              </select>
+            </div>
+          </div>
+          <div id="fuScopeChipsWrap" class="member-chips hidden"></div>
+          <div>
+            <label class="field-label">未命中触发词时的兜底默认回复（留空则仅命中触发词才回复）</label>
+            <input id="fuFallbackInput" type="text" placeholder="留空表示仅命中触发词才自动回复" />
+          </div>
+        </div>
+
+        <div id="fuRulesList" class="template-list" style="max-height: 150px;"></div>
+
+        <div class="two-col-grid">
+          <input id="newFuKeywords" type="text" placeholder="触发词（多个用逗号隔开，如：是否继续,continue）" />
+          <input id="newFuReply" type="text" placeholder="自动回复内容（如：继续执行）" />
+        </div>
+        <button id="addFuRuleBtn" type="button" class="btn-secondary">+ 添加自动跟进规则</button>
+      </div>
+
+      <div class="mini-card">
+        <div class="mini-card-title">
+          <span>📋 最近自动审批 / 跟进 / 拦截日志</span>
+          <button id="apClearLogBtn" type="button" class="btn-ghost xs-btn">清空日志</button>
+        </div>
+        <div id="approverLogList" class="dispatch-log" style="max-height: 95px;">暂无记录</div>
+      </div>
+
+      <div class="dialog-actions">
+        <button id="apCancelBtn" type="button" class="btn-ghost">关闭</button>
+        <button id="apSaveBtn" type="button" class="btn-primary">保存全部规则并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 多套 Google 云端与表格库弹窗 -->
+  <div id="globalCloudModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <div class="dialog-head-row">
+        <h3>☁️ Google 云端与表格方案库（支持按组分配多套）</h3>
+        <div style="display:flex;flex-direction:column;gap:5px;">
+          <label class="switch-label">
+            <input id="shareLeaderGoogleToggle" type="checkbox" checked />
+            <span><b>云端/表格大屏窗统一共用「组长」已登录的谷歌账号</b>（免重复登录）</span>
+          </label>
+          <label class="switch-label">
+            <input id="cloudAutoSyncToggle" type="checkbox" />
+            <span>抓到组员新消息时自动推送到对应表格</span>
+          </label>
+        </div>
+      </div>
+      <div id="cloudProfilesList" class="cloud-profile-list"></div>
+      <div class="mini-card">
+        <div class="mini-card-title"><span>+ 添加 / 编辑云端与表格方案</span></div>
+        <div class="two-col-grid">
+          <div>
+            <label class="field-label">方案名称（如：A组剪辑表）</label>
+            <input id="cpNameInput" type="text" placeholder="方案名称" />
+          </div>
+          <div>
+            <label class="field-label">适用分组</label>
+            <select id="cpGroupSelect"></select>
+          </div>
+        </div>
+        <label class="field-label">Google Sheets 表格链接</label>
+        <input id="cpSheetInput" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." />
+        <label class="field-label">Google Drive 共享文件夹链接</label>
+        <input id="cpDriveInput" type="text" placeholder="https://drive.google.com/drive/folders/..." />
+        <label class="field-label">Google Apps Script 桥接 URL（选填）</label>
+        <input id="cpScriptInput" type="text" placeholder="https://script.google.com/macros/s/.../exec" />
+        <div class="btn-row" style="margin-top: 4px;">
+          <button id="cpSaveProfileBtn" type="button" class="btn-primary">保存该方案</button>
+          <button id="cpResetFormBtn" type="button" class="btn-ghost">清空表单（新建）</button>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button id="globalCloudCancelBtn" type="button" class="btn-ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 💾 配置一键备份与恢复弹窗 -->
+  <div id="backupModal" class="modal hidden">
+    <div class="dialog-box wide-dialog">
+      <h3>💾 配置导出备份与一键恢复</h3>
+      <p class="hint-text">
+        可将当前所有分组、组员名单、多套云端表格方案、快捷话术预设、自动审批/跟进规则以及主题设置导出为一个 JSON 文件；重装或换电脑时一键恢复即可。
+      </p>
+      <div class="btn-row">
+        <button id="exportBackupBtn" type="button" class="btn-primary">📤 导出配置备份文件 (.json)</button>
+        <button id="importBackupBtn" type="button" class="btn-secondary">📥 从备份文件恢复配置</button>
+      </div>
+      <div class="dialog-actions">
+        <button id="backupCloseBtn" type="button" class="btn-ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 组员专属：Google 云端与表格连接弹窗 -->
+  <div id="memberCloudModal" class="modal hidden">
+    <div class="dialog-box wide-dialog">
+      <h3 id="memberCloudTitle">☁️ 组员专属云端与表格连接</h3>
+      <label class="field-label">连接模式</label>
+      <select id="mcModeSelect">
+        <option value="auto">自动匹配所属分组的云端方案（无则用默认总表）</option>
+        <option value="profile">指定使用方案库中的某套方案</option>
+        <option value="custom">手动填写该组员独立链接</option>
+      </select>
+      <div id="mcProfilePickerWrap" class="hidden">
+        <label class="field-label">选择方案</label>
+        <select id="mcProfileSelect"></select>
+      </div>
+      <div id="mcCustomFields" class="cloud-fields hidden">
+        <label class="field-label">该组员专属 Google Sheets 表格链接</label>
+        <input id="mcSheetUrl" type="text" placeholder="https://docs.google.com/spreadsheets/d/..." />
+        <label class="field-label">该组员专属 Google Drive 文件夹链接</label>
+        <input id="mcDriveUrl" type="text" placeholder="https://drive.google.com/drive/folders/..." />
+        <label class="field-label">该组员专属 Google Apps Script 桥接 URL（选填）</label>
+        <input id="mcAppsScriptUrl" type="text" placeholder="https://script.google.com/macros/s/.../exec" />
+      </div>
+      <div id="mcEffectivePreview" class="ai-preview"></div>
+      <div class="btn-row">
+        <button id="mcSendToMuseBtn" type="button" class="btn-secondary">📨 发送云端/表格链接给该组员 Muse</button>
+        <button id="mcPushRowBtn" type="button" class="btn-ghost">⬆️ 推送该组员消息到表格</button>
+      </div>
+      <div class="dialog-actions">
+        <button id="mcCancelBtn" type="button" class="btn-ghost">关闭</button>
+        <button id="mcSaveBtn" type="button" class="btn-primary">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cookie 免登录导入弹窗 -->
+  <div id="cookieModal" class="modal hidden">
+    <div class="dialog-box wide-dialog">
+      <h3 id="cookieModalTitle">🍪 粘贴 Cookie JSON 免登录</h3>
+      <p class="hint-text">
+        在 Chrome 打开已登录的 <code>muse.ai</code>，用 Cookie-Editor 扩展点击 <b>Export → JSON</b>，粘贴到下方即可直接写入该账号独立会话，免重新登录且永久保存。
+      </p>
+      <textarea id="cookieJsonInput" rows="8" placeholder='[{"name":"...","value":"...","domain":".muse.ai",...}]'></textarea>
+      <div class="dialog-actions">
+        <button id="cookieCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="cookieConfirmBtn" type="button" class="btn-primary">导入并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量导入 Chrome 名单弹窗 -->
+  <div id="batchChromeModal" class="modal hidden">
+    <div class="dialog-box wide-dialog">
+      <h3>📥 从本机 Chrome 批量导入组员名单</h3>
+      <p class="hint-text">勾选要载入的 Chrome 用户，将自动创建对应组员（默认休眠态，不占内存，按需唤醒）。</p>
+      <div class="picker-row">
+        <span class="muted">导入到分组：</span>
+        <select id="batchImportGroupSelect"></select>
+      </div>
+      <div id="batchChromeList" class="batch-list"></div>
+      <div class="dialog-actions">
+        <button id="batchChromeCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="batchChromeConfirmBtn" type="button" class="btn-primary">导入选中用户</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 行内快捷话术弹出菜单 -->
+  <div id="presetPopover" class="context-menu preset-popover hidden"></div>
+
+  <!-- 自定义右键菜单 -->
+  <div id="contextMenu" class="context-menu hidden">
+    <button id="ctxPinBtn" type="button">📌 固定置顶</button>
+    <button id="ctxRenameBtn" type="button">重命名</button>
+    <button id="ctxWakeSleepBtn" type="button">唤醒 / 休眠</button>
+    <button id="ctxCloudBtn" type="button">☁️ 云端与表格配置</button>
+    <button id="ctxDeleteBtn" type="button" class="ctx-danger">删除</button>
+  </div>
+
+  <!-- 自定义重命名弹窗 -->
+  <div id="renameModal" class="modal hidden">
+    <div class="dialog-box">
+      <h3 id="renameDialogTitle">重命名</h3>
+      <input id="renameDialogInput" type="text" placeholder="请输入新名称" />
+      <div class="dialog-actions">
+        <button id="renameCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="renameConfirmBtn" type="button" class="btn-primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 左下角悬停预览近5条消息浮窗 -->
+  <div id="hoverHistoryPopover" class="hover-history-popover hidden"></div>
+
+  <!-- 快捷新增指挥预设弹窗 -->
+  <div id="quickPresetModal" class="modal hidden">
+    <div class="dialog-box">
+      <h3>⚡ 新增快捷指令预设</h3>
+      <input id="qpTitleInput" type="text" placeholder="预设名称（如：催交进度）" />
+      <textarea id="qpContentInput" rows="3" placeholder="输入预设指令正文..."></textarea>
+      <div class="dialog-actions">
+        <button id="qpCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="qpConfirmBtn" type="button" class="btn-primary">保存预设</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 📊 表格批量导入新组员 + Muse Cookie 弹窗 -->
+  <div id="tableImportModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <h3>📊 表格批量导入组员与 Muse Cookie</h3>
+      <p class="hint-text">
+        支持直接从 <b>Google 表格 / Excel</b> 复制粘贴三列（Tab 分隔或逗号分隔）：<code>组员名称</code> | <code>所属分组</code> | <code>Muse Cookie JSON（选填）</code>，也可上传 <code>.csv/.tsv</code> 文件。导入后自动建组、建组员并写入 Cookie 免登录。
+      </p>
+      <div class="btn-row">
+        <label class="btn-secondary upload-btn-label">
+          📂 选择 CSV / TSV 表格文件
+          <input id="tableImportFileInput" type="file" accept=".csv,.tsv,.txt" hidden />
+        </label>
+        <button id="tableImportExampleBtn" type="button" class="btn-ghost">📝 填入格式示例</button>
+        <button id="tableImportParseBtn" type="button" class="btn-secondary">🔍 预览解析结果</button>
+      </div>
+      <textarea id="tableImportTextarea" rows="7" placeholder="示例（每行一个组员，Tab 或 | 分隔）：&#10;A8	A组	[{&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.muse.ai&quot;}]&#10;A9	A组	"></textarea>
+      <div id="tableImportPreview" class="batch-list" style="max-height: 170px;">
+        <div class="muted">粘贴表格内容后点击「🔍 预览解析结果」，或直接点击「确认批量导入」。</div>
+      </div>
+      <div class="dialog-actions">
+        <button id="tableImportCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="tableImportConfirmBtn" type="button" class="btn-primary">确认批量导入并写入 Cookie</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🎨 本地 ChatGPT 自动生图桥接设置弹窗 -->
+  <div id="bridgeModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <div class="dialog-head-row">
+        <h3>🎨 本地 ChatGPT 自动生图桥接（v0.15.4 全能挂机版）</h3>
+        <label class="switch-label">
+          <input id="bridgeEnabledToggle" type="checkbox" />
+          <span><b>启用自动生图桥接</b></span>
+        </label>
+      </div>
+      <p class="hint-text">
+        开启后，只要组员 Muse 输出 <code>[生图] 提示词内容 | 文件名.png</code>，软件自动调用本地 ChatGPT 出图、静默保存到同步目录、等待云端上传并自动通知 Muse。支持自动开新聊天防串图、共享号池限流自动切号与按日期/分组建目录。
+      </p>
+
+      <div class="mini-card">
+        <label class="field-label">📁 本地图片保存根目录（选 Google Drive 同步目录即可自动上传云端）</label>
+        <div class="row-reply-bar">
+          <input id="bridgeSaveDirInput" type="text" placeholder="点击右侧按钮选择本地保存文件夹..." readonly />
+          <button id="bridgeSelectFolderBtn" type="button" class="btn-secondary">选择文件夹</button>
+        </div>
+        <label class="field-label">🔗 对应的 Google Drive 云端文件夹链接或路径（会明确告诉组员 Muse 去哪里拿图）</label>
+        <input id="bridgeDriveFolderLinkInput" type="text" placeholder="例如：https://drive.google.com/drive/folders/... 或 我的云端硬盘/项目/Chat gpt" />
+
+        <div class="three-col-grid">
+          <div>
+            <label class="field-label">⏳ 云端同步延迟（秒）</label>
+            <input id="bridgeSyncDelayInput" type="number" min="0" max="120" value="15" />
+          </div>
+          <div>
+            <label class="field-label">🔄 每 N 张自动开新聊天（0=关闭）</label>
+            <input id="bridgeNewChatEveryNInput" type="number" min="0" max="50" value="5" />
+          </div>
+          <div>
+            <label class="field-label">指令触发前缀</label>
+            <input id="bridgeTriggerTagInput" type="text" value="[生图]" placeholder="[生图]" />
+          </div>
+        </div>
+
+        <div class="two-col-grid" style="margin-top:4px;">
+          <label class="switch-label">
+            <input id="bridgeAutoSubfolderToggle" type="checkbox" />
+            <span>📂 按「日期 / 分组」自动建子文件夹（如 2026-11-28/A组/）</span>
+          </label>
+          <label class="switch-label">
+            <input id="bridgeSoundAlertToggle" type="checkbox" checked />
+            <span>🔔 异常/验证/拦截时触发系统桌面通知与提示音</span>
+          </label>
+        </div>
+
+        <div class="two-col-grid">
+          <label class="switch-label">
+            <input id="bridgeAutoPrefixToggle" type="checkbox" checked />
+            <span>自动补全「请生成一张图片：」前缀</span>
+          </label>
+          <label class="switch-label">
+            <input id="bridgeAutoReplyToggle" type="checkbox" checked />
+            <span>同步延迟结束后自动通知组员 Muse</span>
+          </label>
+        </div>
+
+        <label class="field-label">自动回复给 Muse 的话术模板（<code>{filename}</code>=文件名，<code>{folder}</code>=云端目录/子路径）</label>
+        <input id="bridgeReplyTemplateInput" type="text" value="图片已生成并同步到云端目录（{folder}），文件名：{filename}，请去该目录核对并继续下一步。" />
+      </div>
+
+      <!-- 🌐 ChatGPT 共享账号池 -->
+      <div class="mini-card">
+        <div class="mini-card-title">
+          <span>🌐 ChatGPT 共享账号池（按单号独立冷却 · 限流自动切号）</span>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button id="openPoolImportBtn" type="button" class="btn-secondary xs-btn">📊 批量导入号池</button>
+            <label class="switch-label">
+              <input id="bridgeUseSharedPoolToggle" type="checkbox" />
+              <span><b>优先使用共享号池</b></span>
+            </label>
+          </div>
+        </div>
+        <p class="hint-text">
+          开启后，所有组员的 <code>[生图]</code> 任务自动从号池调度空闲账号；某号额度耗尽后按其<b>专属冷却时长（默认 24 小时，Plus 可改 3 小时）</b>自动冷却并无缝切换下一个可用号。
+        </p>
+        <div id="bridgePoolList" class="batch-list" style="max-height: 175px;">
+          <div class="muted">暂无共享池账号，可在下方单条添加或点「📊 批量导入号池」。</div>
+        </div>
+        <div class="pool-add-row">
+          <input id="bridgePoolNewNameInput" type="text" placeholder="备注（如：免费-01）" style="width: 120px;" />
+          <select id="bridgePoolNewCategorySelect" style="width: 92px;" title="账号分类">
+            <option value="免费号">免费号</option>
+            <option value="Plus号">Plus号</option>
+            <option value="Team号">Team号</option>
+            <option value="其他">其他</option>
+          </select>
+          <input id="bridgePoolNewCooldownInput" type="number" min="0.5" max="168" step="0.5" value="24" style="width: 72px;" title="额度耗尽后的冷却小时数（免费号建议24，Plus建议3）" />
+          <span class="muted" style="white-space:nowrap;">小时</span>
+          <input id="bridgePoolNewCookieInput" type="text" placeholder="ChatGPT Cookie JSON（选填）" style="flex: 1;" />
+          <button id="bridgePoolAddBtn" type="button" class="btn-secondary">+ 加入号池</button>
+        </div>
+      </div>
+
+      <div class="mini-card">
+        <div class="mini-card-title">
+          <span>📋 自动生图桥接实时日志</span>
+          <button id="bridgeClearLogBtn" type="button" class="btn-ghost xs-btn">清空日志</button>
+        </div>
+        <div id="bridgeLogList" class="dispatch-log" style="max-height: 110px;">暂无生图任务记录</div>
+      </div>
+      <div class="dialog-actions">
+        <button id="bridgeCancelBtn" type="button" class="btn-ghost">关闭</button>
+        <button id="bridgeSaveBtn" type="button" class="btn-primary">保存桥接配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🎨 组员专属本地 ChatGPT 浏览器弹窗（支持 Cookie 导入与手动查看） -->
+  <div id="chatgptModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <strong id="chatgptModalTitle">组员 ChatGPT 生图窗口</strong>
+          <span id="chatgptModalPartition" class="badge"></span>
+          <span id="chatgptStatusBadge" class="badge status-badge">独立本地会话</span>
+        </div>
+        <div class="modal-actions">
+          <button id="chatgptGrabLatestBtn" type="button" class="btn-secondary" title="立即把当前页面最新生成的图片保存到本地目录">⬇️ 保存当前图</button>
+          <button id="chatgptCookieBtn" type="button" class="btn-ghost">🍪 导入 Cookie</button>
+          <button id="chatgptReloadBtn" type="button" class="btn-ghost">⟳ 刷新</button>
+          <button id="chatgptCloseBtn" type="button" class="btn-danger">收起到后台</button>
+        </div>
+      </div>
+      <div class="quick-reply-bar">
+        <input id="chatgptTestPromptInput" type="text" placeholder="测试生图指令：提示词内容 | 文件名.png（回车直接测试自动生图并保存）" />
+        <button id="chatgptTestRunBtn" type="button" class="btn-primary">🎨 测试自动生图并保存</button>
+      </div>
+      <div id="chatgptWebviewHost" class="webview-host"></div>
+    </div>
+  </div>
+
+  <!-- 📊 ChatGPT 共享号池批量导入弹窗 -->
+  <div id="poolBatchImportModal" class="modal hidden">
+    <div class="dialog-box xl-dialog">
+      <h3>📊 批量导入 ChatGPT 共享账号池（含备注、分类与冷却时长）</h3>
+      <p class="hint-text">
+        支持直接从 <b>Google 表格 / Excel</b> 复制粘贴（Tab 或 <code>|</code> 分隔，也支持上传 CSV/TSV）：<br/>
+        格式：<code>账号备注</code> | <code>分类(免费号/Plus号/Team号/其他)</code> | <code>冷却小时数(默认24，Plus默认3)</code> | <code>ChatGPT Cookie JSON(选填)</code>
+      </p>
+      <div class="btn-row">
+        <label class="btn-secondary upload-btn-label">
+          📂 选择 CSV / TSV 表格文件
+          <input id="poolImportFileInput" type="file" accept=".csv,.tsv,.txt" hidden />
+        </label>
+        <button id="poolImportExampleBtn" type="button" class="btn-ghost">📝 填入格式示例</button>
+        <button id="poolImportParseBtn" type="button" class="btn-secondary">🔍 预览解析结果</button>
+      </div>
+      <textarea id="poolImportTextarea" rows="7" placeholder="示例（每行一个号，Tab 或 | 分隔）：&#10;免费-01	免费号	24	[{&quot;name&quot;:&quot;...&quot;,&quot;domain&quot;:&quot;.chatgpt.com&quot;}]&#10;Plus-01	Plus号	3	"></textarea>
+      <div id="poolImportPreview" class="batch-list" style="max-height: 170px;">
+        <div class="muted">粘贴表格内容后点击「🔍 预览解析结果」，或直接点击「确认批量导入号池」。</div>
+      </div>
+      <div class="dialog-actions">
+        <button id="poolImportCancelBtn" type="button" class="btn-ghost">取消</button>
+        <button id="poolImportConfirmBtn" type="button" class="btn-primary">确认批量导入号池并写入 Cookie</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

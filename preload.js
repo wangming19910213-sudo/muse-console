@@ -1,0 +1,18 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('deskAPI', {
+  getState: () => ipcRenderer.invoke('state:get'),
+  saveState: (nextState) => ipcRenderer.invoke('state:save', nextState),
+  listChromeProfiles: () => ipcRenderer.invoke('chrome:listProfiles'),
+  importCookiesJson: (payload) => ipcRenderer.invoke('session:importCookiesJson', payload),
+  callAppsScript: (payload) => ipcRenderer.invoke('cloud:callAppsScript', payload),
+  exportBackup: (currentState) => ipcRenderer.invoke('backup:export', currentState),
+  importBackup: () => ipcRenderer.invoke('backup:import'),
+  selectFolder: () => ipcRenderer.invoke('dialog:selectFolder'),
+  saveChatGptImage: (payload) => ipcRenderer.invoke('chatgpt:saveImage', payload),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+  openInViewer: (payload) => ipcRenderer.invoke('viewer:openUrl', payload),
+  setKeepAwake: (enabled) => ipcRenderer.invoke('power:setKeepAwake', enabled),
+  notifySystem: (payload) => ipcRenderer.invoke('system:notify', payload),
+  clearWebCache: (partitions) => ipcRenderer.invoke('system:clearWebCache', partitions)
+});
