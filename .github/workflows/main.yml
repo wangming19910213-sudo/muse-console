@@ -71,13 +71,3 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*.zip
-```[cite: 126]
-   * *验证*：确认第 1 行是 `name: Build Windows & macOS Desktop Apps`。
-
-3. **保存配置**：点击右上角绿色按钮 **`Commit changes...`**，在弹出的窗口里再点一次 **`Commit changes`**。
-   * *验证*：页面会跳转回文件预览界面，顶部显示 `.github/workflows/main.yml`。
-
-4. **开始打包**：重新点击顶部菜单的 **`Actions`**，这时左侧就会出现 **`Build Windows & macOS Desktop Apps`**。点进去后，点右侧 **`Run workflow`** → 绿色 **`Run workflow`** 即可开始云端打包。
-   * *验证*：刷新页面后能看到一条黄色的运行中任务，等 3～5 分钟变成绿色对勾后点进去，在最底部 **Artifacts** 下载 `.exe` 和 `.dmg`。
-
-*(小提醒：如果点 `Run workflow` 后报错找不到 `package.json`，请点顶部 `Code` 截屏发我，确认一下文件是不是被多套了一层文件夹。)*
