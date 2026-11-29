@@ -416,8 +416,15 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
 }
 
 async function callAppsScriptBridge({ url, action, payload }) {
-  if (!url || !url.startsWith('http')) {
+  let parsedScriptUrl;
+  try {
+    parsedScriptUrl = new URL(url);
+  } catch (_) {
     return { ok: false, message: '请先填写有效的 Google Apps Script Web App URL' };
+  }
+  const allowedScriptHosts = ['script.google.com', 'script.googleusercontent.com'];
+  if (parsedScriptUrl.protocol !== 'https:' || !allowedScriptHosts.includes(parsedScriptUrl.hostname.toLowerCase())) {
+    return { ok: false, message: '安全限制：仅允许访问 https://script.google.com 或 script.googleusercontent.com' };
   }
   try {
     const resp = await fetch(url, {
@@ -540,6 +547,16 @@ function isGoogleWorkspaceUrl(url) {
 }
 
 app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    delete webPreferences.preloadURL;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = false;
+    if (!params.src || !/^https?:\/\//i.test(params.src)) {
+      event.preventDefault();
+    }
+  });
   if (contents.getType() === 'webview') {
     contents.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:\/\//i.test(url)) {
@@ -597,6 +614,19 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
 
     // 优先使用主进程 session.fetch 直接下载原图（完全绕过网页 CORS 与 Canvas 跨域限制，自带该账号 Cookie）
     if (imageUrl && /^https?:\/\//i.test(imageUrl)) {
+      const imgParsed = new URL(imageUrl);
+      const h = imgParsed.hostname.toLowerCase();
+      if (
+        h === 'localhost' ||
+        h === '::1' ||
+        /^127\./.test(h) ||
+        /^10\./.test(h) ||
+        /^192\.168\./.test(h) ||
+        /^169\.254\./.test(h) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+      ) {
+        return { ok: false, message: '安全拦截：禁止从内网或本机地址下载图片' };
+      }
       const ses = partitionName ? session.fromPartition(partitionName) : session.defaultSession;
       const resp = await ses.fetch(imageUrl, {
         headers: {
@@ -635,7 +665,12 @@ async function saveChatGptImage({ saveDir, subPath, filename, dataUrl, imageUrl,
         fs.mkdirSync(targetDir, { recursive: true });
       }
     }
-    const targetPath = path.join(targetDir, safeName);
+    const resolvedBase = path.resolve(saveDir);
+    const targetPath = path.resolve(targetDir, safeName);
+    const relCheck = path.relative(resolvedBase, targetPath);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return { ok: false, message: '安全拦截：目标路径超出允许的保存目录' };
+    }
     fs.writeFileSync(targetPath, buf);
     const relativePath = cleanSubPath ? `${cleanSubPath}/${safeName}` : safeName;
     return { ok: true, filePath: targetPath, filename: safeName, subPath: cleanSubPath, relativePath, bytes: buf.length };
