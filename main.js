@@ -114,6 +114,8 @@ const DEFAULT_FLOW_BRIDGE = {
   driveFolderLink: '',
   syncDelaySeconds: 15,
   autoSubfolderByDateGroup: false,
+  useSharedPool: false,
+  pool: [],
   imageTriggerTag: '[Flow生图]',
   videoTriggerTag: '[Flow视频]',
   autoReplyMuse: true,
@@ -129,8 +131,8 @@ const DEFAULT_STATE = {
     shareLeaderGoogleForViewer: true,
     keepAwake: false,
     soundAlerts: true,
-    collapseTopTools: false,
-    collapseCommanderDispatch: false
+    collapseTopTools: true,
+    collapseCommanderDispatch: true
   },
   dailyStats: {
     date: '',
@@ -289,7 +291,16 @@ function mergeDefaultState(raw) {
     },
     flowBridge: {
       ...DEFAULT_FLOW_BRIDGE,
-      ...(raw.flowBridge || {})
+      ...(raw.flowBridge || {}),
+      pool: Array.isArray(raw.flowBridge?.pool)
+        ? raw.flowBridge.pool.map((p) => ({
+            ...p,
+            category: p.category || '免费号',
+            cooldownHours: Number.isFinite(Number(p.cooldownHours)) && Number(p.cooldownHours) > 0
+              ? Number(p.cooldownHours)
+              : 24
+          }))
+        : []
     },
     dailyStats: {
       date: raw.dailyStats?.date || '',
