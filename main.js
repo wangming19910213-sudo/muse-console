@@ -1,7 +1,18 @@
 const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
+if (!app.isPackaged) {
+  app.setName('Muse多账号指挥台');
+}
+
+// 去除 Electron 标识，使用标准 Chrome User-Agent，防止 Google Flow / Google 登录拦截
+const CLEAN_CHROME_UA =
+  process.platform === 'darwin'
+    ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+app.userAgentFallback = CLEAN_CHROME_UA;
 const DATA_FILE = path.join(app.getPath('userData'), 'workspace-state.json');
 function getChromeUserDataDir() {
   if (process.platform === 'win32') {
@@ -126,6 +137,8 @@ const DEFAULT_STATE = {
   settings: {
     maxActiveSessions: 20,
     autoSleepIdleMinutes: 15,
+    rollingWakeIntervalMinutes: 15,
+    rollingWakeStaySeconds: 60,
     autoSyncToSheet: false,
     autoSortByLatest: true,
     shareLeaderGoogleForViewer: true,
@@ -146,6 +159,15 @@ const DEFAULT_STATE = {
   followUp: DEFAULT_FOLLOW_UP,
   chatgptBridge: DEFAULT_CHATGPT_BRIDGE,
   flowBridge: DEFAULT_FLOW_BRIDGE,
+  reportLeader: {
+    enabled: true,
+    triggerTag: '[报告组长]',
+    autoWakeLeader: true,
+    ackMember: false,
+    ackText: '[系统指令：问题已入队等待组长裁定，请立即停止输出，严禁回复本条，静默等待 @指令]',
+    poolBufferSeconds: 15,
+    memberCooldownMinutes: 10
+  },
   cloudProfiles: DEFAULT_CLOUD_PROFILES,
   groups: [
     { id: 'all', name: '全部组员' },
@@ -302,6 +324,17 @@ function mergeDefaultState(raw) {
           }))
         : []
     },
+    reportLeader: {
+      enabled: raw.reportLeader?.enabled !== false,
+      triggerTag: (raw.reportLeader?.triggerTag || '[报告组长]').trim() || '[报告组长]',
+      autoWakeLeader: raw.reportLeader?.autoWakeLeader !== false,
+      ackMember: Boolean(raw.reportLeader?.ackMember ?? false),
+      ackText:
+        raw.reportLeader?.ackText ||
+        '[系统指令：问题已入队等待组长裁定，请立即停止输出，严禁回复本条，静默等待 @指令]',
+      poolBufferSeconds: Math.max(0, Math.min(120, Number(raw.reportLeader?.poolBufferSeconds ?? 15))),
+      memberCooldownMinutes: Math.max(1, Math.min(120, Number(raw.reportLeader?.memberCooldownMinutes ?? 10)))
+    },
     dailyStats: {
       date: raw.dailyStats?.date || '',
       imgSuccess: Number(raw.dailyStats?.imgSuccess || 0),
@@ -401,34 +434,72 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
   }
 
   const ses = session.fromPartition(partitionName);
+  ses.setUserAgent(CLEAN_CHROME_UA);
   let successCount = 0;
   let failCount = 0;
 
   for (const c of list) {
     if (!c || !c.name) continue;
     try {
-      const domain = (c.domain || 'muse.ai').replace(/^\./, '');
-      const cookieUrl = c.url || `https://${domain}${c.path || '/'}`;
+      const name = String(c.name).trim();
+      const rawDomain = String(c.domain || '').trim();
+      const cleanHost = rawDomain.replace(/^\.+/, '') || 'muse.ai';
+      const isHostPrefix = name.startsWith('__Host-');
+      const isSecurePrefix = name.startsWith('__Secure-') || isHostPrefix;
+      const cookiePath = isHostPrefix ? '/' : (c.path || '/');
+
+      let sameSiteVal = undefined;
+      if (c.sameSite !== null && c.sameSite !== undefined && String(c.sameSite).trim() !== '') {
+        const s = String(c.sameSite).toLowerCase().trim();
+        if (s === 'no_restriction' || s === 'none') sameSiteVal = 'no_restriction';
+        else if (s === 'lax') sameSiteVal = 'lax';
+        else if (s === 'strict') sameSiteVal = 'strict';
+      }
+
+      const secureFlag = isSecurePrefix || sameSiteVal === 'no_restriction' ? true : Boolean(c.secure ?? true);
+      const scheme = secureFlag ? 'https' : 'http';
+      const cookieUrl = c.url || `${scheme}://${cleanHost}${cookiePath}`;
+
       const details = {
         url: cookieUrl,
-        name: String(c.name),
+        name,
         value: String(c.value ?? ''),
-        path: c.path || '/',
-        secure: Boolean(c.secure ?? true),
+        path: cookiePath,
+        secure: secureFlag,
         httpOnly: Boolean(c.httpOnly ?? false)
       };
-      if (c.domain && !c.hostOnly) details.domain = c.domain;
-      if (c.expirationDate && Number.isFinite(Number(c.expirationDate))) {
+
+      // __Host- Cookie 与 hostOnly Cookie 绝对不能设置 domain，否则 Electron 会直接拒收
+      if (!isHostPrefix && !c.hostOnly && rawDomain) {
+        details.domain = rawDomain;
+      }
+
+      if (!c.session && c.expirationDate && Number.isFinite(Number(c.expirationDate))) {
         details.expirationDate = Number(c.expirationDate);
       }
-      if (c.sameSite) {
-        const s = String(c.sameSite).toLowerCase();
-        if (s === 'no_restriction' || s === 'none') details.sameSite = 'no_restriction';
-        else if (s === 'lax') details.sameSite = 'lax';
-        else if (s === 'strict') details.sameSite = 'strict';
+      if (sameSiteVal) {
+        details.sameSite = sameSiteVal;
       }
-      await ses.cookies.set(details);
-      successCount += 1;
+
+      try {
+        await ses.cookies.set(details);
+        successCount += 1;
+      } catch (_firstErr) {
+        // 兜底重试：去掉 domain 与 sameSite 以 host-only 方式再试一次
+        const fallback = {
+          url: `https://${cleanHost}${cookiePath}`,
+          name,
+          value: String(c.value ?? ''),
+          path: cookiePath,
+          secure: true,
+          httpOnly: Boolean(c.httpOnly ?? false)
+        };
+        if (!c.session && c.expirationDate && Number.isFinite(Number(c.expirationDate))) {
+          fallback.expirationDate = Number(c.expirationDate);
+        }
+        await ses.cookies.set(fallback);
+        successCount += 1;
+      }
     } catch (_) {
       failCount += 1;
     }
@@ -441,7 +512,7 @@ async function importCookiesJson({ partitionName, cookiesJson }) {
     failCount,
     message:
       successCount > 0
-        ? `成功导入 ${successCount} 条 Cookie（跳过 ${failCount} 条），正在刷新页面免登录...`
+        ? `成功导入 ${successCount} 条 Cookie（跳过 ${failCount} 条），正在刷新进入工作台...`
         : `未能写入有效 Cookie（失败 ${failCount} 条），请检查 JSON 格式`
   };
 }
@@ -579,6 +650,7 @@ function isGoogleWorkspaceUrl(url) {
 
 app.on('web-contents-created', (_event, contents) => {
   contents.on('will-attach-webview', (event, webPreferences, params) => {
+    params.useragent = CLEAN_CHROME_UA;
     delete webPreferences.preload;
     delete webPreferences.preloadURL;
     webPreferences.nodeIntegration = false;
@@ -881,6 +953,295 @@ ipcMain.handle('system:clearWebCache', async (_event, partitions) => {
     return { ok: true, clearedCount, freedBytes, freedMB };
   } catch (err) {
     return { ok: false, message: `清理缓存失败: ${err.message}` };
+  }
+});
+
+
+/* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3） ================= */
+const { spawn } = require('child_process');
+const httpMod = require('http');
+
+let vkServerProc = null;
+let vkWatchTimer = null;
+let vkWatchBusy = false;
+const vkProcessedFiles = new Set();
+
+function vkHttpRequest(port, reqPath, method = 'GET', bodyObj = null, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const payloadStr = bodyObj ? JSON.stringify(bodyObj) : null;
+    const req = httpMod.request(
+      {
+        hostname: '127.0.0.1',
+        port: Number(port) || 5080,
+        path: reqPath,
+        method,
+        timeout: timeoutMs,
+        headers: payloadStr
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payloadStr) }
+          : {}
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => (data += chunk));
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode, json: JSON.parse(data || '{}'), raw: data });
+          } catch (_) {
+            resolve({ status: res.statusCode, json: null, raw: data });
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('VideoKit 请求超时'));
+    });
+    if (payloadStr) req.write(payloadStr);
+    req.end();
+  });
+}
+
+function vkDownloadFile(urlStr, destPath) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const req = httpMod.get(
+      { hostname: parsed.hostname, port: parsed.port || 5080, path: parsed.pathname + parsed.search },
+      (res) => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`下载渲染结果失败: HTTP ${res.statusCode}`));
+          return;
+        }
+        const ws = fs.createWriteStream(destPath);
+        res.pipe(ws);
+        ws.on('finish', () => {
+          ws.close();
+          resolve(destPath);
+        });
+        ws.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+async function runVideoKitRenderJob({ port = 5080, videoPath, srtPath, srtText, preset, outputDir, outputName, overrides = {} }) {
+  const p = Number(port) || 5080;
+  let finalSrt = srtText || '';
+  if (!finalSrt && srtPath && fs.existsSync(srtPath)) {
+    finalSrt = fs.readFileSync(srtPath, 'utf-8');
+  }
+  const body = {
+    videoPath,
+    preset: preset || '',
+    subtitlePreset: preset || '',
+    srtPath: srtPath || '',
+    srtText: finalSrt,
+    ...overrides
+  };
+  const created = await vkHttpRequest(p, '/api/canva/render', 'POST', body, 30000);
+  if (created.status < 200 || created.status >= 300 || !created.json) {
+    throw new Error(created.json?.error || `VideoKit 渲染请求失败 (HTTP ${created.status})`);
+  }
+  const jobId = created.json.jobId || created.json.id;
+  if (!jobId) {
+    return { ok: true, raw: created.json };
+  }
+  // 轮询任务状态（最长 8 分钟）
+  const deadline = Date.now() + 8 * 60 * 1000;
+  let lastJob = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const st = await vkHttpRequest(p, `/api/canva/jobs/${encodeURIComponent(jobId)}`, 'GET', null, 10000);
+    lastJob = st.json || {};
+    const status = String(lastJob.status || '').toLowerCase();
+    if (status === 'completed' || status === 'done' || status === 'succeeded') {
+      const outDir = outputDir && fs.existsSync(outputDir) ? outputDir : (videoPath ? path.dirname(videoPath) : os.homedir());
+      fs.mkdirSync(outDir, { recursive: true });
+      const baseName = outputName || `${path.basename(videoPath || 'vk_out', path.extname(videoPath || '.mp4'))}_vk_${Date.now()}.mp4`;
+      const destPath = path.join(outDir, baseName);
+      if (lastJob.outputPath && fs.existsSync(lastJob.outputPath)) {
+        fs.copyFileSync(lastJob.outputPath, destPath);
+      } else if (lastJob.outputUrl) {
+        await vkDownloadFile(lastJob.outputUrl, destPath);
+      }
+      return { ok: true, jobId, filePath: destPath, filename: baseName, job: lastJob };
+    }
+    if (status === 'failed' || status === 'error') {
+      throw new Error(lastJob.error || 'VideoKit 渲染失败');
+    }
+  }
+  throw new Error('VideoKit 渲染超时');
+}
+
+ipcMain.handle('videokit:status', async (_event, payload = {}) => {
+  const port = Number(payload.port) || 5080;
+  try {
+    const res = await vkHttpRequest(port, '/api/health', 'GET', null, 2500);
+    return {
+      ok: true,
+      running: res.status === 200,
+      managed: Boolean(vkServerProc && !vkServerProc.killed),
+      port,
+      health: res.json || {}
+    };
+  } catch (_) {
+    return {
+      ok: true,
+      running: false,
+      managed: Boolean(vkServerProc && !vkServerProc.killed),
+      port
+    };
+  }
+});
+
+ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
+  const sourceDir = String(payload.sourceDir || '').trim();
+  const port = Number(payload.port) || 5080;
+  try {
+    const health = await vkHttpRequest(port, '/api/health', 'GET', null, 1500);
+    if (health.status === 200) {
+      return { ok: true, alreadyRunning: true, port, message: `VideoKit 本地服务已在 ${port} 端口运行` };
+    }
+  } catch (_) {}
+
+  if (!sourceDir || !fs.existsSync(path.join(sourceDir, 'bin', 'videokit-web-server.cjs'))) {
+    return { ok: false, message: '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录' };
+  }
+
+  if (vkServerProc && !vkServerProc.killed) {
+    try { vkServerProc.kill(); } catch (_) {}
+    vkServerProc = null;
+  }
+
+  const nodeBin = process.platform === 'darwin'
+    ? (fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : (fs.existsSync('/usr/local/bin/node') ? '/usr/local/bin/node' : 'node'))
+    : 'node';
+
+  const env = {
+    ...process.env,
+    ELECTRON_OVERRIDE_DIST_PATH: '/tmp',
+    VIDEOKIT_WEB_PORT: String(port)
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+
+  vkServerProc = spawn(nodeBin, ['bin/videokit-web-server.cjs'], {
+    cwd: sourceDir,
+    env,
+    stdio: 'ignore',
+    detached: false
+  });
+  vkServerProc.on('exit', () => {
+    vkServerProc = null;
+  });
+
+  // 等待最多 8 秒确认端口就绪
+  for (let i = 0; i < 16; i += 1) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const h = await vkHttpRequest(port, '/api/health', 'GET', null, 1000);
+      if (h.status === 200) {
+        return { ok: true, port, message: `VideoKit 本地服务已启动（http://localhost:${port}）` };
+      }
+    } catch (_) {}
+  }
+  return { ok: false, message: 'VideoKit 服务启动超时，请确认该目录已运行过 npm install 与 npm run build:web' };
+});
+
+ipcMain.handle('videokit:stopServer', async () => {
+  if (vkServerProc && !vkServerProc.killed) {
+    try { vkServerProc.kill(); } catch (_) {}
+    vkServerProc = null;
+    return { ok: true, message: '已停止由指挥台托管的 VideoKit 本地服务' };
+  }
+  return { ok: true, message: '当前没有由指挥台启动的 VideoKit 服务' };
+});
+
+ipcMain.handle('videokit:fetchPresets', async (_event, payload = {}) => {
+  const port = Number(payload.port) || 5080;
+  try {
+    const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
+    if (res.status === 200 && res.json) {
+      return { ok: true, presets: res.json };
+    }
+    return { ok: false, message: `拉取预设失败 (HTTP ${res.status})` };
+  } catch (err) {
+    return { ok: false, message: `无法连接 VideoKit（localhost:${port}）：${err.message}` };
+  }
+});
+
+ipcMain.handle('videokit:renderTask', async (_event, payload = {}) => {
+  try {
+    return await runVideoKitRenderJob(payload);
+  } catch (err) {
+    return { ok: false, message: err.message || String(err) };
+  }
+});
+
+ipcMain.handle('videokit:syncWatchFolders', async (_event, payload = {}) => {
+  if (vkWatchTimer) {
+    clearInterval(vkWatchTimer);
+    vkWatchTimer = null;
+  }
+  const enabled = Boolean(payload.enabled);
+  const watchRoot = String(payload.watchRoot || '').trim();
+  const outputDir = String(payload.outputDir || '').trim();
+  const port = Number(payload.port) || 5080;
+
+  if (!enabled || !watchRoot || !fs.existsSync(watchRoot)) {
+    return { ok: true, active: false };
+  }
+
+  vkWatchTimer = setInterval(async () => {
+    if (vkWatchBusy) return;
+    vkWatchBusy = true;
+    try {
+      const entries = fs.readdirSync(watchRoot, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.startsWith('_') || ent.name.startsWith('.')) continue;
+        const presetName = ent.name;
+        const subDir = path.join(watchRoot, presetName);
+        const files = fs.readdirSync(subDir);
+        const videos = files.filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f) && !f.startsWith('.'));
+        for (const vf of videos) {
+          const fullVideo = path.join(subDir, vf);
+          if (vkProcessedFiles.has(fullVideo)) continue;
+          const base = vf.replace(/\.[^.]+$/, '');
+          const srtCandidate = path.join(subDir, `${base}.srt`);
+          if (!fs.existsSync(srtCandidate)) continue;
+          vkProcessedFiles.add(fullVideo);
+          try {
+            const res = await runVideoKitRenderJob({
+              port,
+              videoPath: fullVideo,
+              srtPath: srtCandidate,
+              preset: presetName,
+              outputDir: outputDir || path.join(watchRoot, '_成品输出'),
+              outputName: `${base}_${presetName}.mp4`
+            });
+            if (res && res.ok) {
+              const doneDir = path.join(subDir, '_已处理');
+              fs.mkdirSync(doneDir, { recursive: true });
+              try { fs.renameSync(fullVideo, path.join(doneDir, vf)); } catch (_) {}
+              try { fs.renameSync(srtCandidate, path.join(doneDir, `${base}.srt`)); } catch (_) {}
+            }
+          } catch (_) {
+            vkProcessedFiles.delete(fullVideo);
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      vkWatchBusy = false;
+    }
+  }, 6000);
+
+  return { ok: true, active: true, watchRoot };
+});
+
+app.on('before-quit', () => {
+  if (vkWatchTimer) clearInterval(vkWatchTimer);
+  if (vkServerProc && !vkServerProc.killed) {
+    try { vkServerProc.kill(); } catch (_) {}
   }
 });
 

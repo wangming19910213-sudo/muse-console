@@ -1,6 +1,6 @@
 {
   "name": "muse-desk-console",
-  "version": "0.15.4",
+  "version": "0.15.5",
   "description": "Muse 多账号指挥台桌面版（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
@@ -26,6 +26,7 @@
       "package.json"
     ],
     "win": {
+      "artifactName": "Muse-Console-${version}-Win-${arch}-${target}.${ext}",
       "target": [
         {
           "target": "nsis",
@@ -42,14 +43,10 @@
       ]
     },
     "nsis": {
-      "artifactName": "Muse-Console-${version}-Win-${arch}-Setup.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    },
-    "portable": {
-      "artifactName": "Muse-Console-${version}-Win-${arch}-Portable.${ext}"
     },
     "mac": {
       "artifactName": "Muse-Console-${version}-Mac-${arch}.${ext}",

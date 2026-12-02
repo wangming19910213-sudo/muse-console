@@ -1,4 +1,4 @@
-# Muse 多账号指挥台 v0.15.4（GitHub Actions 双端自动打包版）
+# Muse 多账号指挥台 v0.15.5（GitHub Actions 双端自动打包版）
 
 ## 一键在云端同时编译 Windows (.exe) 和 macOS (.dmg) 独立安装包
 使用本仓库模板，不需要本机有 Windows 电脑，分发给别人时对方也**无需安装 Node.js 或任何环境**。
@@ -12,4 +12,4 @@
    - `Muse-Console-macOS`：包含 Apple 芯片（M1/M2/M3/M4）和 Intel 芯片的 `.dmg` 安装包
 
 ### 进阶：自动生成 Release 下载页
-如果你用 Git 推送一个版本标签（如 `git tag v0.15.4 && git push origin v0.15.4`），GitHub Actions 会自动创建一个 Release 页面并把所有安装包挂上去。
+如果你用 Git 推送一个版本标签（如 `git tag v0.15.5 && git push origin v0.15.5`），GitHub Actions 会自动创建一个 Release 页面并把所有安装包挂上去。

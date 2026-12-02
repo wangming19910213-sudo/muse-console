@@ -14,5 +14,11 @@ contextBridge.exposeInMainWorld('deskAPI', {
   openInViewer: (payload) => ipcRenderer.invoke('viewer:openUrl', payload),
   setKeepAwake: (enabled) => ipcRenderer.invoke('power:setKeepAwake', enabled),
   notifySystem: (payload) => ipcRenderer.invoke('system:notify', payload),
-  clearWebCache: (partitions) => ipcRenderer.invoke('system:clearWebCache', partitions)
+  clearWebCache: (partitions) => ipcRenderer.invoke('system:clearWebCache', partitions),
+  vkStatus: (payload) => ipcRenderer.invoke('videokit:status', payload),
+  vkStartServer: (payload) => ipcRenderer.invoke('videokit:startServer', payload),
+  vkStopServer: () => ipcRenderer.invoke('videokit:stopServer'),
+  vkFetchPresets: (payload) => ipcRenderer.invoke('videokit:fetchPresets', payload),
+  vkRenderTask: (payload) => ipcRenderer.invoke('videokit:renderTask', payload),
+  vkSyncWatchFolders: (payload) => ipcRenderer.invoke('videokit:syncWatchFolders', payload)
 });
