@@ -402,6 +402,32 @@ const leaderInjectRosterBtn = document.getElementById('leaderInjectRosterBtn');
 const leaderAutoForwardToggle = document.getElementById('leaderAutoForwardToggle');
 const leaderScanAiCmdBtn = document.getElementById('leaderScanAiCmdBtn');
 const leaderAiCmdPreview = document.getElementById('leaderAiCmdPreview');
+const reportLeaderEnabledToggle = document.getElementById('reportLeaderEnabledToggle');
+const reportLeaderTagInput = document.getElementById('reportLeaderTagInput');
+const reportPoolBufferInput = document.getElementById('reportPoolBufferInput');
+const reportCooldownInput = document.getElementById('reportCooldownInput');
+const reportLeaderAckToggle = document.getElementById('reportLeaderAckToggle');
+const commPoolStatusText = document.getElementById('commPoolStatusText');
+const commPoolFlushBtn = document.getElementById('commPoolFlushBtn');
+const commPoolClearBtn = document.getElementById('commPoolClearBtn');
+const commPoolList = document.getElementById('commPoolList');
+const leaderBroadcastReportRuleBtn = document.getElementById('leaderBroadcastReportRuleBtn');
+const leaderSaveReportCfgBtn = document.getElementById('leaderSaveReportCfgBtn');
+const leaderReportLogBox = document.getElementById('leaderReportLogBox');
+const processedReportKeys = new Set();
+
+// 沟通调度池（待报组长队列 + 待回传组员队列）与单人冷却记录
+const pendingReportsToLeader = []; // Array<{ id, accountId, accountName, groupName, issueBody, timeStr, ts }>
+const pendingRepliesToMembers = []; // Array<{ id, targetLabel, accountIds, text, timeStr, status }>
+const memberReportCooldownMap = new Map(); // accountId -> lastReportTs
+const waitingLeaderMemberIds = new Set(); // 当前正在等待组长裁定的组员 ID（轮巡期间不强制休眠）
+let reportPoolFlushTimer = null;
+let isFlushingReportPool = false;
+let isDispatchingMemberReplies = false;
+let rollingWakeCursor = 0;
+let rollingWakeActiveBatchIds = new Set();
+let rollingWakeReleaseTimer = null;
+let rollingWakeIntervalTimer = null;
 const templateListEl = document.getElementById('templateList');
 const newTplTitle = document.getElementById('newTplTitle');
 const newTplContent = document.getElementById('newTplContent');
@@ -1188,7 +1214,11 @@ function patchEntityRowDOM(itemObj, isLeader = false) {
   const isAwake = webviewMap.has(itemObj.id);
   row.classList.toggle('is-sleeping', !isAwake);
   row.classList.toggle('is-pinned', Boolean(itemObj.pinned));
-  if (!isLeader) row.classList.toggle('has-unread', Boolean(itemObj.hasUnread));
+  if (!isLeader) {
+    row.classList.toggle('has-unread', Boolean(itemObj.hasUnread));
+    const wb = row.querySelector('.waiting-leader-badge');
+    if (wb) wb.classList.toggle('hidden', !waitingLeaderMemberIds.has(itemObj.id));
+  }
 
   const statusPill = row.querySelector('.status-pill');
   if (statusPill) {
@@ -1363,6 +1393,8 @@ function isAccountInScope(accountId, scope, groupIds, accountIds) {
   return true;
 }
 
+const approverFailCooldown = new Map();
+
 async function runAutoApproverInPage(cfg) {
   try {
     if (!cfg || !cfg.enabled) return { action: 'disabled' };
@@ -1377,7 +1409,6 @@ async function runAutoApproverInPage(cfg) {
 
     const isMatchBtnText = (txt) => {
       if (!txt || txt.length > 26) return false;
-      // 排除明显的取消/拒绝/删除按钮
       if (
         txt.includes('取消') ||
         txt.includes('拒绝') ||
@@ -1385,24 +1416,47 @@ async function runAutoApproverInPage(cfg) {
         txt.includes('deny') ||
         txt.includes('reject') ||
         txt.includes('删除') ||
-        txt.includes('delete')
+        txt.includes('delete') ||
+        txt.includes('已允许') ||
+        txt.includes('已批准') ||
+        txt.includes('approved') ||
+        txt.includes('allowed')
       ) {
         return false;
       }
       return customKws.some((kw) => txt === kw || txt.includes(kw));
     };
 
-    const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter((btn) => {
-      if (btn.disabled) return false;
-      const r = btn.getBoundingClientRect();
+    const isVisibleAndClickable = (el) => {
+      if (!el || el.disabled) return false;
+      if (el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-hidden') === 'true') return false;
+      // 排除下拉菜单箭头/组合按钮的展开按钮
+      const hasPopup = el.getAttribute('aria-haspopup');
+      if (hasPopup === 'menu' || hasPopup === 'listbox') return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || parseFloat(st.opacity) < 0.1) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
       if (r.width < 22 || r.height < 18) return false;
+      if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) return false;
+      return true;
+    };
+
+    const allCandidates = Array.from(document.querySelectorAll('button, [role="button"]')).filter((btn) => {
+      if (!isVisibleAndClickable(btn)) return false;
       const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
       return isMatchBtnText(txt);
     });
 
-    if (buttons.length === 0) return { action: 'none' };
+    if (allCandidates.length === 0) return { action: 'none' };
 
-    const btn = buttons[buttons.length - 1];
+    // 优先选择位于活跃弹窗 / 对话框 / 悬浮卡片内的按钮，避免误点历史对话里的旧按钮
+    const modalCandidates = allCandidates.filter((btn) =>
+      Boolean(btn.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-state="open"], .modal'))
+    );
+    const pool = modalCandidates.length > 0 ? modalCandidates : allCandidates;
+    const btn = pool[pool.length - 1];
     const btnTextRaw = (btn.innerText || btn.textContent || '').trim();
 
     let card = btn.parentElement;
@@ -1413,7 +1467,6 @@ async function runAutoApproverInPage(cfg) {
     }
     const cardText = ((card && card.innerText) || btnTextRaw || '').toLowerCase();
 
-    // 根域名精准匹配（提取卡片里的域名或直接匹配边界）
     const matchesRootDomain = (text, domain) => {
       const d = String(domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
       if (!d) return false;
@@ -1506,13 +1559,46 @@ async function runAutoApproverInPage(cfg) {
       return { action: 'skipped', reason: `未命中放行规则（按钮：${btnTextRaw} | 文本：${cardText.slice(0, 45).replace(/\s+/g, ' ')}）` };
     }
 
-    // 防误点：延迟 320ms 后二次复核按钮状态与文本再点击
-    await new Promise((r) => setTimeout(r, 320));
-    if (!document.body.contains(btn) || btn.disabled) {
-      return { action: 'skipped', reason: '二次复核时按钮已消失或禁用' };
+    // 防误点：延迟 300ms 后二次复核按钮状态再触发完整指针+鼠标事件
+    await new Promise((r) => setTimeout(r, 300));
+    if (!document.body.contains(btn) || !isVisibleAndClickable(btn)) {
+      return { action: 'skipped', reason: '二次复核时按钮已消失或不可点击' };
     }
+
+    try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+    try { btn.focus({ preventScroll: true }); } catch (_) {}
+
+    const rect = btn.getBoundingClientRect();
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    const commonInit = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+
+    try { btn.dispatchEvent(new PointerEvent('pointerover', commonInit)); } catch (_) {}
+    try { btn.dispatchEvent(new PointerEvent('pointerenter', commonInit)); } catch (_) {}
+    try { btn.dispatchEvent(new MouseEvent('mouseover', commonInit)); } catch (_) {}
+    try { btn.dispatchEvent(new PointerEvent('pointerdown', commonInit)); } catch (_) {}
+    try { btn.dispatchEvent(new MouseEvent('mousedown', commonInit)); } catch (_) {}
+    try { btn.dispatchEvent(new PointerEvent('pointerup', { ...commonInit, buttons: 0 })); } catch (_) {}
+    try { btn.dispatchEvent(new MouseEvent('mouseup', { ...commonInit, buttons: 0 })); } catch (_) {}
     btn.click();
-    return { action: 'approved', reason: `[${matchLabel}] 点击「${btnTextRaw}」` };
+
+    // 点击生效校验：等待 550ms 检查按钮是否消失、禁用或文案改变
+    await new Promise((r) => setTimeout(r, 550));
+    const stillAlive = document.body.contains(btn) && isVisibleAndClickable(btn);
+    const afterText = stillAlive ? (btn.innerText || btn.textContent || '').trim() : '';
+    if (!stillAlive || afterText !== btnTextRaw) {
+      return { action: 'approved', reason: `[${matchLabel}] 点击「${btnTextRaw}」并校验生效` };
+    }
+
+    // DOM 点击未关闭弹窗，交由 Electron 原生鼠标坐标点击兜底
+    return {
+      action: 'needs_native_click',
+      x: cx,
+      y: cy,
+      btnTextRaw,
+      matchLabel,
+      reason: `[${matchLabel}] DOM点击未生效，尝试原生坐标(${cx},${cy})点击「${btnTextRaw}」`
+    };
   } catch (err) {
     return { action: 'error', reason: String(err) };
   }
@@ -1550,7 +1636,36 @@ async function runAutoApproverOnWebview(entry) {
       return;
     }
 
-    if (res.action === 'approved') {
+    if (res.action === 'needs_native_click') {
+      const coolUntil = approverFailCooldown.get(entry.id) || 0;
+      if (Date.now() < coolUntil) return;
+      try {
+        entry.el.sendInputEvent({ type: 'mouseMove', x: res.x, y: res.y });
+        entry.el.sendInputEvent({ type: 'mouseDown', x: res.x, y: res.y, button: 'left', clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 60));
+        entry.el.sendInputEvent({ type: 'mouseUp', x: res.x, y: res.y, button: 'left', clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 650));
+        const verifyRes = await entry.el.executeJavaScript(`(() => {
+          const el = document.elementFromPoint(${res.x}, ${res.y});
+          const btn = el && el.closest ? el.closest('button, [role="button"]') : null;
+          if (!btn) return { closed: true };
+          const txt = (btn.innerText || btn.textContent || '').trim();
+          return { closed: btn.disabled || txt !== ${JSON.stringify(res.btnTextRaw)} };
+        })()`, true);
+        if (verifyRes && verifyRes.closed) {
+          consecutiveBlacklistBlocks.set(entry.id, 0);
+          appendApproverLog(`✅ [${who}] 原生鼠标点击审批通过：[${res.matchLabel}]「${res.btnTextRaw}」`);
+          showToast(`🛡️ [${who}] 已自动审批通过`);
+          bumpDailyStat('approvedCount');
+        } else {
+          approverFailCooldown.set(entry.id, Date.now() + 12000);
+          appendApproverLog(`⚠️ [${who}] 点击「${res.btnTextRaw}」后弹窗仍未消失（已冷却12秒防刷屏）`);
+        }
+      } catch (nativeErr) {
+        approverFailCooldown.set(entry.id, Date.now() + 12000);
+        appendApproverLog(`⚠️ [${who}] 原生点击兜底失败：${nativeErr.message || nativeErr}`);
+      }
+    } else if (res.action === 'approved') {
       consecutiveBlacklistBlocks.set(entry.id, 0);
       appendApproverLog(`✅ [${who}] 自动审批通过：${res.reason}`);
       showToast(`🛡️ [${who}] 已自动审批通过`);
@@ -2197,9 +2312,11 @@ async function captureLatestForAccount(account, silent = true) {
         if (state.settings.autoSyncToSheet) pushSingleAccountToSheet(account, true);
         if (!isInitial && !isOwnEcho) {
           const fullMsg = extracted.fullMessage || extracted.message;
+          await evaluateReportLeaderForAccount(account, fullMsg);
           await evaluateAutoFollowUp(account, fullMsg);
           await evaluateChatGptBridgeForAccount(account, fullMsg);
           await evaluateFlowBridgeForAccount(account, fullMsg);
+          await evaluateVideoKitBridgeForAccount(account, fullMsg);
         }
         if (state.settings.autoSortByLatest && currentView === 'commander') {
           renderCommanderFeed();
@@ -2537,16 +2654,356 @@ cmdRetryFailedBtn.addEventListener('click', async () => {
   await dispatchToTargets(retryList, retryText, cmdDispatchLog);
 });
 
+function renderCommPoolUI() {
+  if (!commPoolStatusText || !commPoolList) return;
+  const toLeaderCount = pendingReportsToLeader.length;
+  const toMemberCount = pendingRepliesToMembers.length;
+
+  if (toLeaderCount === 0 && toMemberCount === 0) {
+    commPoolStatusText.textContent = '📭 沟通池空闲（待报组长 0 · 待回传组员 0）';
+    commPoolList.innerHTML = `<div class="muted">暂无排队中的求助或待回传指令</div>`;
+    return;
+  }
+
+  commPoolStatusText.textContent = `📬 沟通池排队中（待报组长 ${toLeaderCount} · 待回传组员 ${toMemberCount}）`;
+  const rowsHtml = [];
+
+  pendingReportsToLeader.forEach((item) => {
+    rowsHtml.push(`
+      <div class="comm-pool-item">
+        <span><b>⬆️ 待报组长</b> [${escapeHtml(item.accountName)} · ${escapeHtml(item.timeStr)}]：${escapeHtml(item.issueBody.slice(0, 42))}</span>
+        <span class="muted">缓冲排队</span>
+      </div>
+    `);
+  });
+
+  pendingRepliesToMembers.forEach((item) => {
+    rowsHtml.push(`
+      <div class="comm-pool-item is-reply">
+        <span><b>⬇️ 待回传</b> [→ ${escapeHtml(item.targetLabel)} · ${escapeHtml(item.timeStr)}]：${escapeHtml(item.text.slice(0, 42))}</span>
+        <span class="muted">${escapeHtml(item.status || '等待投递')}</span>
+      </div>
+    `);
+  });
+
+  commPoolList.innerHTML = rowsHtml.join('');
+}
+
+async function sendMessageToLeaderMuse(text, silentToast = false) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return { ok: false, reason: '内容为空' };
+
+  try {
+    const wasSleeping = !webviewMap.has(state.leader.id);
+    const entry = wakeSession(state.leader.id, state.leader.url, true);
+    entry.lastUsed = Date.now();
+    if (currentView === 'leader') {
+      mountLeaderWebview();
+    }
+
+    if (!entry.ready) {
+      if (!silentToast) showToast('⚡ 组长 Muse 正在休眠，自动唤醒中...');
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 6500);
+        entry.el.addEventListener(
+          'did-finish-load',
+          () => {
+            clearTimeout(timer);
+            setTimeout(resolve, 1400);
+          },
+          { once: true }
+        );
+      });
+    } else if (wasSleeping) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+
+    const code = `(${sendReplyInMusePage.toString()})(${JSON.stringify(trimmed)})`;
+    const res = await entry.el.executeJavaScript(code, true);
+    if (res && res.needLogin) {
+      state.leader.status = 'need-login';
+      renderLeaderStatus();
+      patchEntityRowDOM(state.leader, true);
+      return { ok: false, reason: '组长 Muse 尚未登录' };
+    }
+    if (res && res.ok) {
+      const nowTime = getNowTimeStr();
+      state.leader.latestMessage = `我：${trimmed}`;
+      state.leader.latestTime = nowTime;
+      state.leader.lastUpdatedTs = Date.now();
+      state.leader.status = 'online';
+      pushRecentHistory(state.leader, `我：${trimmed}`, nowTime);
+      await persist();
+      renderLeaderStatus();
+      patchEntityRowDOM(state.leader, true);
+      setTimeout(() => captureLatestForLeader(true), 4000);
+      setTimeout(() => captureLatestForLeader(true), 10000);
+      setTimeout(() => captureLatestForLeader(true), 18000);
+      return { ok: true };
+    }
+    return { ok: false, reason: res?.reason || '发送给组长 Muse 失败' };
+  } catch (err) {
+    return { ok: false, reason: String(err.message || err) };
+  }
+}
+
+async function flushReportPoolToLeader() {
+  if (reportPoolFlushTimer) {
+    clearTimeout(reportPoolFlushTimer);
+    reportPoolFlushTimer = null;
+  }
+  if (isFlushingReportPool || pendingReportsToLeader.length === 0) return;
+
+  isFlushingReportPool = true;
+  const batch = pendingReportsToLeader.splice(0, pendingReportsToLeader.length);
+  renderCommPoolUI();
+
+  try {
+    const namesList = batch.map((b) => `@${b.accountName}`).join('、');
+    const itemsText = batch
+      .map(
+        (b, idx) =>
+          `${idx + 1}. 【组员代号：${b.accountName} | 分组：${b.groupName} | 时间：${b.timeStr}】
+   具体问题：${b.issueBody}`
+      )
+      .join('\n\n');
+
+    // 每次提问尾部强注入：明确要求给出具体解决方法，并严格按 @组员代号: 具体解决方法 格式输出
+    const mergedPrompt = [
+      `【组员求助汇总（共 ${batch.length} 条）】`,
+      itemsText,
+      `---`,
+      `【系统格式与裁定要求（务必严格遵守）】`,
+      `1. 请针对以上每个组员的具体问题，直接给出可执行的具体解决方法或下一步操作指令（不要只做空泛安慰）。`,
+      `2. 回复时必须严格按「@组员代号: 具体解决方法」的格式逐行输出（例如：@${batch[0].accountName}: 跳过报错文件，改用备用模板重新生成并继续下一步）。`,
+      `3. 涉及组员代号（${namesList}）与冒号缺一不可，不要在指令后面写多余闲聊解释，系统将自动解析并回传给对应组员。`
+    ].join('\n');
+
+    const res = await sendMessageToLeaderMuse(mergedPrompt, true);
+    if (res.ok) {
+      const logLine = `✅ [${getNowTimeStr()}] 沟通池已合并转报 ${batch.length} 条求助给组长（${batch.map((b) => b.accountName).join(', ')}）`;
+      appendApproverLog(logLine);
+      if (leaderReportLogBox) {
+        leaderReportLogBox.classList.remove('hidden');
+        leaderReportLogBox.textContent = logLine;
+      }
+      showToast(`📨 已将沟通池 ${batch.length} 条求助合并发送给组长 Muse`, 3500);
+    } else {
+      // 发送失败则放回队列头部，避免丢失
+      pendingReportsToLeader.unshift(...batch);
+      const errLine = `❌ [${getNowTimeStr()}] 沟通池上报组长失败：${res.reason}`;
+      appendApproverLog(errLine);
+      if (leaderReportLogBox) {
+        leaderReportLogBox.classList.remove('hidden');
+        leaderReportLogBox.textContent = errLine;
+      }
+      showToast(errLine, 4200);
+    }
+  } finally {
+    isFlushingReportPool = false;
+    renderCommPoolUI();
+  }
+}
+
+async function processPendingMemberRepliesQueue() {
+  if (isDispatchingMemberReplies || pendingRepliesToMembers.length === 0) return;
+  isDispatchingMemberReplies = true;
+
+  try {
+    while (pendingRepliesToMembers.length > 0) {
+      const job = pendingRepliesToMembers[0];
+      job.status = '正在唤醒/投递...';
+      renderCommPoolUI();
+
+      const targets = state.accounts.filter((a) => job.accountIds.includes(a.id));
+      if (targets.length > 0) {
+        await dispatchToTargets(targets, `[组长裁定与解决方法] ${job.text}`, null);
+        targets.forEach((acc) => {
+          waitingLeaderMemberIds.delete(acc.id);
+          patchEntityRowDOM(acc, false);
+        });
+      }
+      pendingRepliesToMembers.shift();
+      renderCommPoolUI();
+    }
+  } finally {
+    isDispatchingMemberReplies = false;
+    renderCommPoolUI();
+  }
+}
+
+async function evaluateReportLeaderForAccount(account, incomingMsg) {
+  const cfg = state?.reportLeader;
+  if (!cfg || cfg.enabled === false || !incomingMsg) return;
+  if (incomingMsg.startsWith('我：') || incomingMsg.startsWith('[系统')) return;
+
+  const tag = (cfg.triggerTag || '[报告组长]').trim();
+  if (!tag || !incomingMsg.includes(tag)) return;
+
+  const dedupeKey = `report:${account.id}:${incomingMsg}`;
+  if (processedReportKeys.has(dedupeKey)) return;
+  processedReportKeys.add(dedupeKey);
+
+  // 单组员防刷屏冷却检查
+  const cooldownMins = Math.max(1, Number(cfg.memberCooldownMinutes ?? 10));
+  const lastReportTs = memberReportCooldownMap.get(account.id) || 0;
+  const now = Date.now();
+  if (lastReportTs > 0 && now - lastReportTs < cooldownMins * 60 * 1000) {
+    const remainMin = Math.ceil((cooldownMins * 60 * 1000 - (now - lastReportTs)) / 60000);
+    appendApproverLog(`⏳ [${account.name}] 触发「${tag}」，但在 ${cooldownMins} 分钟冷却期内（剩余约 ${remainMin} 分），已拦截防刷屏`);
+    return;
+  }
+  memberReportCooldownMap.set(account.id, now);
+
+  const idx = incomingMsg.indexOf(tag);
+  const issueBody = incomingMsg.slice(idx + tag.length).trim() || incomingMsg.trim();
+  const groupLabel = getGroupName(account.groupId);
+
+  // 标记该组员处于「等待组长裁定」状态（轮巡休眠时保留活跃，且卡片显示橙色徽章）
+  waitingLeaderMemberIds.add(account.id);
+  patchEntityRowDOM(account, false);
+
+  pendingReportsToLeader.push({
+    id: `rep-${now}-${account.id}`,
+    accountId: account.id,
+    accountName: account.name,
+    groupName: groupLabel,
+    issueBody,
+    timeStr: getNowTimeStr(),
+    ts: now
+  });
+  renderCommPoolUI();
+
+  const bufferSec = Math.max(0, Math.min(120, Number(cfg.poolBufferSeconds ?? 15)));
+  appendApproverLog(`🆘 [${account.name}] 求助已进入沟通池（${bufferSec}秒缓冲聚合后上报组长）：${issueBody.slice(0, 40)}`);
+  showToast(`🆘 [${account.name}] 已入沟通池，${bufferSec} 秒后自动合并转报组长...`, 3500);
+  triggerSystemAlert(`🆘 组员求助入池 [${account.name}]`, issueBody.slice(0, 80), true);
+
+  // 第一层默认静默（ackMember=false），不给组员发废话回执彻底杜绝来回客套死循环；若开启则发绝对静默系统命令
+  if (cfg.ackMember === true) {
+    const ackMsg =
+      cfg.ackText || '[系统指令：问题已入队等待组长裁定，请立即停止输出，严禁回复本条，静默等待 @指令]';
+    await sendDirectReplyToAccount(account, ackMsg, null, null, true, true);
+  }
+
+  if (bufferSec === 0) {
+    await flushReportPoolToLeader();
+  } else if (!reportPoolFlushTimer) {
+    reportPoolFlushTimer = setTimeout(() => {
+      reportPoolFlushTimer = null;
+      flushReportPoolToLeader();
+    }, bufferSec * 1000);
+  }
+}
+
+commPoolFlushBtn.addEventListener('click', async () => {
+  if (pendingReportsToLeader.length === 0) {
+    showToast('当前沟通池没有待上报组长的求助');
+    return;
+  }
+  await flushReportPoolToLeader();
+});
+
+commPoolClearBtn.addEventListener('click', () => {
+  if (reportPoolFlushTimer) {
+    clearTimeout(reportPoolFlushTimer);
+    reportPoolFlushTimer = null;
+  }
+  pendingReportsToLeader.length = 0;
+  pendingRepliesToMembers.length = 0;
+  renderCommPoolUI();
+  showToast('已清空沟通池待发队列');
+});
+
+leaderSaveReportCfgBtn.addEventListener('click', async () => {
+  const bufVal = Math.max(0, Math.min(120, parseInt(reportPoolBufferInput.value, 10) || 0));
+  const cdVal = Math.max(1, Math.min(120, parseInt(reportCooldownInput.value, 10) || 10));
+  reportPoolBufferInput.value = String(bufVal);
+  reportCooldownInput.value = String(cdVal);
+
+  state.reportLeader = {
+    ...(state.reportLeader || {}),
+    enabled: reportLeaderEnabledToggle.checked,
+    triggerTag: reportLeaderTagInput.value.trim() || '[报告组长]',
+    poolBufferSeconds: bufVal,
+    memberCooldownMinutes: cdVal,
+    autoWakeLeader: true,
+    ackMember: reportLeaderAckToggle.checked
+  };
+  await persist();
+  showToast('🆘 沟通调度池设置已保存');
+});
+
+reportLeaderEnabledToggle.addEventListener('change', async () => {
+  state.reportLeader = {
+    ...(state.reportLeader || {}),
+    enabled: reportLeaderEnabledToggle.checked
+  };
+  await persist();
+  showToast(reportLeaderEnabledToggle.checked ? '已开启 [报告组长] 自动入池' : '已关闭 [报告组长] 自动入池');
+});
+
+leaderBroadcastReportRuleBtn.addEventListener('click', async () => {
+  const tag = (reportLeaderTagInput.value || state.reportLeader?.triggerTag || '[报告组长]').trim() || '[报告组长]';
+  const ruleMsg = [
+    `【系统协作规范通知】`,
+    `日常正常进度无需汇报；如果遇到卡住、报错、缺少素材或需要组长裁定的问题，请直接在回复中严格按以下格式输出一行：`,
+    `${tag} 简要描述你遇到的具体问题和卡点`,
+    `输出该行后请立即停止说话并静默等待，系统会自动转报组长并把「[组长裁定与解决方法]」回传给你。`
+  ].join('\n');
+
+  if (!state.accounts || state.accounts.length === 0) {
+    showToast('当前没有组员');
+    return;
+  }
+  showToast(`正在向全部 ${state.accounts.length} 名组员下发「${tag}」求助规范...`);
+  await dispatchToTargets([...state.accounts], ruleMsg, null);
+});
+
+let lastRemindedBadFormatLeaderMsg = '';
+
 async function parseAndForwardLeaderAICommand(messageText, isAuto = false) {
   if (!messageText) return;
-  const regex = /@([^\s:：]+)\s*[:：]\s*([\s\S]+?)(?=(?:\s+@[^\s:：]+\s*[:：])|$)/g;
+  // 跳过我们自己发给组长的系统消息或提醒消息
+  if (
+    messageText.startsWith('我：') ||
+    messageText.includes('【组员求助汇总') ||
+    messageText.includes('【系统格式与裁定要求') ||
+    messageText.includes('⚠️ 系统未识别到')
+  ) {
+    return;
+  }
+
+  // 容错正则解析：兼容 @A1: 内容、@A1：内容、[@A1]: 内容、@A1 内容（空格分隔）
+  const regex = /\[?@([^\s:：\]]+)\]?\s*(?:[:：]|\s+)\s*([\s\S]+?)(?=(?:\s+\[?@[^\s:：\]]+\]?\s*(?:[:：]|\s+))|$)/g;
   const matches = [];
   let m;
   while ((m = regex.exec(messageText)) !== null) {
-    matches.push({ targetName: m[1].trim(), content: m[2].trim() });
+    const targetName = m[1].trim();
+    const content = m[2].trim();
+    if (targetName && content) {
+      matches.push({ targetName, content });
+    }
   }
+
   if (matches.length === 0) {
-    if (!isAuto) showToast('组长最新回复中未检测到 @目标: 内容 格式的指令');
+    if (!isAuto) {
+      showToast('组长最新回复中未检测到 @目标: 内容 格式的指令');
+    } else if (
+      waitingLeaderMemberIds.size > 0 &&
+      messageText.length > 8 &&
+      lastRemindedBadFormatLeaderMsg !== messageText
+    ) {
+      // 兜底校验：当前有组员在等待裁定，但组长回复没带 @代号 格式时，自动追问纠正一次
+      lastRemindedBadFormatLeaderMsg = messageText;
+      const waitingNames = state.accounts
+        .filter((a) => waitingLeaderMemberIds.has(a.id))
+        .map((a) => `@${a.name}`)
+        .join('、');
+      const remindMsg = `⚠️ 系统未识别到「@组员代号: 具体解决方法」格式，无法自动回传给组员（当前等待裁定：${waitingNames || '相关组员'}）。请严格按「@组员代号: 具体解决方法」格式重新输出一次。`;
+      appendApproverLog(`⚠️ 组长回复缺少 @代号 格式，已自动触发兜底格式提醒`);
+      await sendMessageToLeaderMuse(remindMsg, true);
+    }
     return;
   }
 
@@ -2559,23 +3016,37 @@ async function parseAndForwardLeaderAICommand(messageText, isAuto = false) {
       targets = [...state.accounts];
     } else {
       const matchedGroup = state.groups.find((g) => g.name === cmd.targetName);
-      if (matchedGroup) targets = state.accounts.filter((a) => a.groupId === matchedGroup.id);
-      else {
-        const matchedAcc = state.accounts.find((a) => a.name === cmd.targetName);
+      if (matchedGroup) {
+        targets = state.accounts.filter((a) => a.groupId === matchedGroup.id);
+      } else {
+        const matchedAcc = state.accounts.find(
+          (a) => a.name.toLowerCase() === cmd.targetName.toLowerCase()
+        );
         if (matchedAcc) targets = [matchedAcc];
       }
     }
 
     if (targets.length > 0) {
-      await dispatchToTargets(targets, `[组长指令] ${cmd.content}`, null);
-      summaryLines.push(`已派发给「${cmd.targetName}」(${targets.length}人)：${cmd.content.slice(0, 40)}`);
+      pendingRepliesToMembers.push({
+        id: `rep-back-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        targetLabel: cmd.targetName,
+        accountIds: targets.map((t) => t.id),
+        text: cmd.content,
+        timeStr: getNowTimeStr(),
+        status: '排队回传中'
+      });
+      summaryLines.push(`已入池回传「${cmd.targetName}」(${targets.length}人)：${cmd.content.slice(0, 36)}`);
     } else {
       summaryLines.push(`未找到目标「${cmd.targetName}」`);
     }
   }
 
+  renderCommPoolUI();
   leaderAiCmdPreview.classList.remove('hidden');
   leaderAiCmdPreview.textContent = summaryLines.join(' | ');
+
+  // 立即顺序投递回传队列（自动唤醒休眠组员）
+  await processPendingMemberRepliesQueue();
 }
 
 /* ================= 渲染逻辑（支持最新自动排序 + 固定置顶 + 拖拽换位/换组） ================= */
@@ -3083,6 +3554,11 @@ function buildMemberRowElement(acc) {
     identity.appendChild(pinBadge);
   }
 
+  const waitBadge = document.createElement('span');
+  waitBadge.className = `waiting-leader-badge ${waitingLeaderMemberIds.has(acc.id) ? '' : 'hidden'}`;
+  waitBadge.textContent = '⏳ 等待组长裁定';
+  identity.appendChild(waitBadge);
+
   const groupTag = document.createElement('span');
   groupTag.className = 'group-tag';
   groupTag.textContent = getGroupName(acc.groupId);
@@ -3426,6 +3902,13 @@ function renderTemplates() {
 function renderLeaderPanel() {
   renderLeaderStatus();
   leaderAutoForwardToggle.checked = Boolean(state.leader.autoForwardAI);
+  const rCfg = state.reportLeader || {};
+  reportLeaderEnabledToggle.checked = rCfg.enabled !== false;
+  reportLeaderTagInput.value = rCfg.triggerTag || '[报告组长]';
+  reportPoolBufferInput.value = String(rCfg.poolBufferSeconds ?? 15);
+  reportCooldownInput.value = String(rCfg.memberCooldownMinutes ?? 10);
+  reportLeaderAckToggle.checked = Boolean(rCfg.ackMember ?? false);
+  renderCommPoolUI();
   renderTemplates();
 }
 
@@ -3924,6 +4407,19 @@ function openCookieImportModal(title, partitionName, webviewEl) {
   cookieTargetPartition = partitionName;
   cookieTargetWebview = webviewEl;
   cookieModalTitle.textContent = `🍪 为「${title}」粘贴 Cookie JSON 免登录`;
+  const hintEl = cookieModal.querySelector('.hint-text');
+  if (hintEl) {
+    if (partitionName && partitionName.startsWith('persist:flow')) {
+      hintEl.innerHTML =
+        '在 Chrome 登录 Google 账号并打开 <code>labs.google/fx/tools/flow</code> 进入创作界面后，用 Cookie-Editor 点击 <b>Export → JSON</b> 粘贴到下方即可免登录（也可导入后点击页面里的「使用 Google Flow 创建」按钮自动静默登录）。';
+    } else if (partitionName && partitionName.startsWith('persist:chatgpt')) {
+      hintEl.innerHTML =
+        '在 Chrome 打开已登录的 <code>chatgpt.com</code>，用 Cookie-Editor 扩展点击 <b>Export → JSON</b>，粘贴到下方即可免登录且永久保存。';
+    } else {
+      hintEl.innerHTML =
+        '在 Chrome 打开已登录的 <code>muse.ai</code>，用 Cookie-Editor 扩展点击 <b>Export → JSON</b>，粘贴到下方即可直接写入该账号独立会话，免重新登录且永久保存。';
+    }
+  }
   cookieJsonInput.value = '';
   cookieModal.classList.remove('hidden');
   setTimeout(() => cookieJsonInput.focus(), 30);
@@ -3943,7 +4439,18 @@ cookieConfirmBtn.addEventListener('click', async () => {
   showToast(res.message || '导入处理完成', 4000);
   if (res.ok) {
     cookieModal.classList.add('hidden');
-    if (cookieTargetWebview) cookieTargetWebview.reload();
+    if (cookieTargetWebview) {
+      if (cookieTargetPartition && cookieTargetPartition.startsWith('persist:flow')) {
+        const flowUrl = (state?.flowBridge?.flowUrl || 'https://labs.google/fx/tools/flow').trim() || 'https://labs.google/fx/tools/flow';
+        try {
+          cookieTargetWebview.loadURL(flowUrl);
+        } catch (_) {
+          cookieTargetWebview.reload();
+        }
+      } else {
+        cookieTargetWebview.reload();
+      }
+    }
   }
 });
 
@@ -6533,10 +7040,91 @@ async function evaluateFlowBridgeForAccount(account, incomingMsg) {
 
 /* ================= 初始化 ================= */
 const autoSleepMinsInput = document.getElementById('autoSleepMinsInput');
+const rollingWakeIntervalInput = document.getElementById('rollingWakeIntervalInput');
+const rollingWakeStayInput = document.getElementById('rollingWakeStayInput');
 
 function getAutoSleepMinutes() {
   const v = Number(state?.settings?.autoSleepIdleMinutes ?? 15);
   return Math.max(0, Math.min(120, Number.isFinite(v) ? v : 15));
+}
+
+function getRollingWakeIntervalMinutes() {
+  const v = Number(state?.settings?.rollingWakeIntervalMinutes ?? 15);
+  return Math.max(0, Math.min(240, Number.isFinite(v) ? v : 15));
+}
+
+function getRollingWakeStaySeconds() {
+  const v = Number(state?.settings?.rollingWakeStaySeconds ?? 60);
+  return Math.max(15, Math.min(600, Number.isFinite(v) ? v : 60));
+}
+
+async function runRollingWakeCycle() {
+  const intervalMins = getRollingWakeIntervalMinutes();
+  if (intervalMins <= 0) return;
+  const allAccounts = state.accounts || [];
+  if (allAccounts.length === 0) return;
+
+  // 找出当前处于休眠中的组员，按游标分批唤醒
+  const sleepingAccounts = allAccounts.filter((a) => !webviewMap.has(a.id));
+  if (sleepingAccounts.length === 0) return;
+
+  const limit = getMaxActiveSessions();
+  const freeSlots = Math.max(1, limit - webviewMap.size);
+  const batchSize = Math.min(sleepingAccounts.length, freeSlots);
+
+  const batch = [];
+  for (let i = 0; i < batchSize; i += 1) {
+    const idx = (rollingWakeCursor + i) % sleepingAccounts.length;
+    batch.push(sleepingAccounts[idx]);
+  }
+  rollingWakeCursor = (rollingWakeCursor + batchSize) % sleepingAccounts.length;
+
+  const staySec = getRollingWakeStaySeconds();
+  rollingWakeActiveBatchIds = new Set(batch.map((a) => a.id));
+
+  appendApproverLog(`🌙 [定时轮巡唤醒] 唤醒 ${batch.length} 名组员（${batch.map((b) => b.name).join(', ')}），停留抓包 ${staySec} 秒...`);
+  batch.forEach((acc) => {
+    wakeSession(acc.id, acc.url, false);
+  });
+
+  // 在停留期间主动补抓两次消息，确保捕捉到最新 [报告组长] / [生图] / [Flow]
+  const midDelay = Math.max(8000, Math.floor((staySec * 1000) / 2));
+  setTimeout(() => {
+    batch.forEach((acc) => {
+      if (webviewMap.has(acc.id)) captureLatestForAccount(acc, true);
+    });
+  }, midDelay);
+
+  if (rollingWakeReleaseTimer) clearTimeout(rollingWakeReleaseTimer);
+  rollingWakeReleaseTimer = setTimeout(() => {
+    let sleptCount = 0;
+    batch.forEach((acc) => {
+      rollingWakeActiveBatchIds.delete(acc.id);
+      if (activeAccount && activeAccount.id === acc.id) return;
+      if (acc.pinned) return;
+      // 若该组员刚触发了 [报告组长] 正在等待组长裁定，或者正在生图/Flow中，则保留唤醒不休眠
+      if (waitingLeaderMemberIds.has(acc.id)) return;
+      if (bridgeBusyAccounts.has(acc.id) || flowBusyAccounts.has(acc.id)) return;
+      if (sleepSessionById(acc.id, true)) {
+        sleptCount += 1;
+      }
+    });
+    if (sleptCount > 0) {
+      appendApproverLog(`💤 [定时轮巡结束] 停留抓包完毕，已自动休眠 ${sleptCount} 名无异常组员释放内存`);
+    }
+  }, staySec * 1000);
+}
+
+function restartRollingWakeScheduler() {
+  if (rollingWakeIntervalTimer) {
+    clearInterval(rollingWakeIntervalTimer);
+    rollingWakeIntervalTimer = null;
+  }
+  const mins = getRollingWakeIntervalMinutes();
+  if (mins <= 0) return;
+  rollingWakeIntervalTimer = setInterval(() => {
+    runRollingWakeCycle();
+  }, mins * 60 * 1000);
 }
 
 autoSleepMinsInput.addEventListener('change', async () => {
@@ -6545,6 +7133,28 @@ autoSleepMinsInput.addEventListener('change', async () => {
   state.settings.autoSleepIdleMinutes = v;
   await persist();
   showToast(v === 0 ? '已设为永不自动休眠（手动休眠或超上限才休眠）' : `空闲 ${v} 分钟无新动态后自动休眠`);
+});
+
+rollingWakeIntervalInput.addEventListener('change', async () => {
+  const v = Math.max(0, Math.min(240, parseInt(rollingWakeIntervalInput.value, 10) || 0));
+  rollingWakeIntervalInput.value = String(v);
+  state.settings.rollingWakeIntervalMinutes = v;
+  await persist();
+  restartRollingWakeScheduler();
+  showToast(
+    v === 0
+      ? '已关闭定时分批轮巡唤醒'
+      : `🌙 已设置每 ${v} 分钟自动分批唤醒休眠组员（每次停留抓包 ${getRollingWakeStaySeconds()} 秒）`,
+    3600
+  );
+});
+
+rollingWakeStayInput.addEventListener('change', async () => {
+  const v = Math.max(15, Math.min(600, parseInt(rollingWakeStayInput.value, 10) || 60));
+  rollingWakeStayInput.value = String(v);
+  state.settings.rollingWakeStaySeconds = v;
+  await persist();
+  showToast(`🌙 每次轮巡唤醒停留抓包时长已设为 ${v} 秒`);
 });
 
 function autoWakeConfiguredAccounts() {
@@ -6571,11 +7181,14 @@ function autoWakeConfiguredAccounts() {
   }
   maxActiveInput.value = String(getMaxActiveSessions());
   autoSleepMinsInput.value = String(getAutoSleepMinutes());
+  rollingWakeIntervalInput.value = String(getRollingWakeIntervalMinutes());
+  rollingWakeStayInput.value = String(getRollingWakeStaySeconds());
   applyThemeAndDecor();
   applyKeepAwakeState(Boolean(state.settings.keepAwake), true);
   applyCollapsibleLayoutState();
   fullRender();
   renderMiniDashboard();
+  restartRollingWakeScheduler();
 
   // 启动后自动按上限唤醒账号开始后台自动抓消息（不用一会点一下一会点一下）
   setTimeout(() => {
@@ -6604,6 +7217,7 @@ function autoWakeConfiguredAccounts() {
       if (id === state.leader.id && state.leader.pinned) return;
       const acc = state.accounts.find((a) => a.id === id);
       if (acc && acc.pinned) return;
+      if (waitingLeaderMemberIds.has(id) || rollingWakeActiveBatchIds.has(id)) return;
       if (now - entry.lastUsed > thresholdMs) {
         sleepSessionById(id, true);
       }
@@ -6622,4 +7236,236 @@ function autoWakeConfiguredAccounts() {
   setInterval(() => {
     renderMiniDashboard();
   }, 30000);
+})();
+
+
+/* ================= VideoKit 本地剪辑桥接（方案 1 + 2 + 3） ================= */
+const vkProcessedMsgKeys = new Set();
+
+function getVideoKitConfig() {
+  if (!state.videoKit) {
+    state.videoKit = {
+      sourceDir: '',
+      port: 5080,
+      bridgeEnabled: false,
+      triggerTag: '[VK渲染]',
+      outputDir: '',
+      autoReply: true,
+      replyTemplate: '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。',
+      watchEnabled: false,
+      watchRoot: ''
+    };
+  }
+  return state.videoKit;
+}
+
+async function refreshVideoKitStatusUI() {
+  const badge = document.getElementById('vkServerStatusBadge');
+  if (!badge) return;
+  const cfg = getVideoKitConfig();
+  const port = Number(document.getElementById('vkPortInput')?.value || cfg.port || 5080);
+  try {
+    const res = await window.deskAPI.vkStatus({ port });
+    if (res && res.running) {
+      badge.textContent = `🟢 运行中 (localhost:${port})`;
+      badge.style.background = 'rgba(16,185,129,0.22)';
+    } else {
+      badge.textContent = `⚪ 未启动 (localhost:${port})`;
+      badge.style.background = 'rgba(148,163,184,0.22)';
+    }
+  } catch (_) {
+    badge.textContent = '⚪ 未连接';
+  }
+}
+
+async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
+  const cfg = state?.videoKit;
+  if (!cfg || !cfg.bridgeEnabled || !incomingMsg) return;
+  const tag = (cfg.triggerTag || '[VK渲染]').trim();
+  if (!tag || !incomingMsg.includes(tag)) return;
+
+  const dedupeKey = `vk:${account.id}:${incomingMsg.slice(0, 180)}`;
+  if (vkProcessedMsgKeys.has(dedupeKey)) return;
+  vkProcessedMsgKeys.add(dedupeKey);
+
+  const afterTag = incomingMsg.slice(incomingMsg.indexOf(tag) + tag.length).trim();
+  const firstLine = afterTag.split(/\r?\n/)[0].trim();
+  let videoPath = '';
+  let preset = '';
+  let srtPath = '';
+  let srtText = '';
+  let overrides = {};
+
+  if (firstLine.startsWith('{')) {
+    try {
+      const obj = JSON.parse(firstLine);
+      videoPath = obj.video || obj.videoPath || '';
+      preset = obj.preset || obj.subtitlePreset || '';
+      srtPath = obj.srt || obj.srtPath || '';
+      srtText = obj.srtText || '';
+      const { video, videoPath: _vp, preset: _pr, subtitlePreset: _sp, srt, srtPath: _srp, srtText: _st, ...rest } = obj;
+      overrides = rest;
+    } catch (e) {
+      showToast(`⚠️ [${account.name}] [VK渲染] JSON 解析失败：${e.message}`, 4000);
+      return;
+    }
+  } else {
+    const parts = firstLine.split('|').map((s) => s.trim());
+    videoPath = parts[0] || '';
+    preset = parts[1] || '';
+    srtPath = parts[2] || '';
+  }
+
+  if (!videoPath) {
+    showToast(`⚠️ [${account.name}] [VK渲染] 缺少视频路径`, 3500);
+    return;
+  }
+
+  showToast(`🎬 [${account.name}] 已提交 VideoKit 渲染：${preset || '默认预设'}`);
+  try {
+    const res = await window.deskAPI.vkRenderTask({
+      port: cfg.port || 5080,
+      videoPath,
+      srtPath,
+      srtText,
+      preset,
+      outputDir: cfg.outputDir || '',
+      overrides
+    });
+    if (res && res.ok) {
+      showToast(`✅ [${account.name}] VideoKit 渲染完成：${res.filename || '成品已保存'}`, 4500);
+      if (cfg.autoReply !== false) {
+        const tpl = cfg.replyTemplate || '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。';
+        const replyMsg = tpl
+          .replace(/\{filename\}/g, res.filename || 'output.mp4')
+          .replace(/\{preset\}/g, preset || '默认预设')
+          .replace(/\{path\}/g, res.filePath || '');
+        await sendDirectReplyToAccount(account, replyMsg, null, null, true);
+      }
+    } else {
+      showToast(`❌ [${account.name}] VideoKit 渲染失败：${res?.message || '未知错误'}`, 4500);
+    }
+  } catch (err) {
+    showToast(`❌ [${account.name}] VideoKit 调用异常：${err.message || err}`, 4500);
+  }
+}
+
+(function initVideoKitUI() {
+  const openBtn = document.getElementById('openVideoKitBtn');
+  const modal = document.getElementById('videokitModal');
+  if (!openBtn || !modal) return;
+
+  const closeBtn = document.getElementById('vkCloseBtn');
+  const sourceDirInput = document.getElementById('vkSourceDirInput');
+  const portInput = document.getElementById('vkPortInput');
+  const bridgeToggle = document.getElementById('vkBridgeEnabledToggle');
+  const tagInput = document.getElementById('vkTriggerTagInput');
+  const outputDirInput = document.getElementById('vkOutputDirInput');
+  const autoReplyToggle = document.getElementById('vkAutoReplyToggle');
+  const replyTplInput = document.getElementById('vkReplyTemplateInput');
+  const watchToggle = document.getElementById('vkWatchEnabledToggle');
+  const watchRootInput = document.getElementById('vkWatchRootInput');
+  const presetBox = document.getElementById('vkPresetPreviewBox');
+
+  openBtn.addEventListener('click', () => {
+    const cfg = getVideoKitConfig();
+    sourceDirInput.value = cfg.sourceDir || '';
+    portInput.value = cfg.port || 5080;
+    bridgeToggle.checked = Boolean(cfg.bridgeEnabled);
+    tagInput.value = cfg.triggerTag || '[VK渲染]';
+    outputDirInput.value = cfg.outputDir || '';
+    autoReplyToggle.checked = cfg.autoReply !== false;
+    replyTplInput.value = cfg.replyTemplate || '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。';
+    watchToggle.checked = Boolean(cfg.watchEnabled);
+    watchRootInput.value = cfg.watchRoot || '';
+    modal.classList.remove('hidden');
+    refreshVideoKitStatusUI();
+  });
+
+  closeBtn?.addEventListener('click', () => modal.classList.add('hidden'));
+
+  document.getElementById('vkSelectSourceDirBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.selectFolder();
+    if (res && res.ok && res.dirPath) sourceDirInput.value = res.dirPath;
+  });
+  document.getElementById('vkSelectOutputDirBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.selectFolder();
+    if (res && res.ok && res.dirPath) outputDirInput.value = res.dirPath;
+  });
+  document.getElementById('vkSelectWatchRootBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.selectFolder();
+    if (res && res.ok && res.dirPath) watchRootInput.value = res.dirPath;
+  });
+
+  document.getElementById('vkStartServerBtn')?.addEventListener('click', async () => {
+    const port = Number(portInput.value) || 5080;
+    showToast('🚀 正在启动本地 VideoKit 网页服务器...');
+    const res = await window.deskAPI.vkStartServer({ sourceDir: sourceDirInput.value.trim(), port });
+    showToast(res?.ok ? `✅ ${res.message}` : `❌ ${res?.message || '启动失败'}`, 4000);
+    refreshVideoKitStatusUI();
+  });
+
+  document.getElementById('vkStopServerBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.vkStopServer();
+    showToast(res?.message || '已停止');
+    refreshVideoKitStatusUI();
+  });
+
+  document.getElementById('vkOpenExternalBtn')?.addEventListener('click', () => {
+    const port = Number(portInput.value) || 5080;
+    window.deskAPI.openExternal(`http://localhost:${port}`);
+  });
+
+  document.getElementById('vkOpenViewerBtn')?.addEventListener('click', () => {
+    const port = Number(portInput.value) || 5080;
+    window.deskAPI.openInViewer({ url: `http://localhost:${port}`, title: `VideoKit 本地剪辑 (localhost:${port})` });
+  });
+
+  document.getElementById('vkFetchPresetsBtn')?.addEventListener('click', async () => {
+    const port = Number(portInput.value) || 5080;
+    const res = await window.deskAPI.vkFetchPresets({ port });
+    if (res && res.ok && res.presets) {
+      const subNames = Object.keys(res.presets.subtitle_presets || {});
+      presetBox.textContent = `已实时拉取 ${subNames.length} 个字幕预设：${subNames.slice(0, 20).join('、')}${subNames.length > 20 ? ' ...' : ''}`;
+      showToast(`✅ 已拉取 ${subNames.length} 个 VideoKit 实时预设`);
+    } else {
+      presetBox.textContent = `❌ ${res?.message || '拉取失败，请先启动本地服务'}`;
+    }
+  });
+
+  document.getElementById('vkSaveBtn')?.addEventListener('click', async () => {
+    state.videoKit = {
+      sourceDir: sourceDirInput.value.trim(),
+      port: Number(portInput.value) || 5080,
+      bridgeEnabled: bridgeToggle.checked,
+      triggerTag: tagInput.value.trim() || '[VK渲染]',
+      outputDir: outputDirInput.value.trim(),
+      autoReply: autoReplyToggle.checked,
+      replyTemplate: replyTplInput.value.trim(),
+      watchEnabled: watchToggle.checked,
+      watchRoot: watchRootInput.value.trim()
+    };
+    await persist();
+    await window.deskAPI.vkSyncWatchFolders({
+      enabled: state.videoKit.watchEnabled,
+      watchRoot: state.videoKit.watchRoot,
+      outputDir: state.videoKit.outputDir,
+      port: state.videoKit.port
+    });
+    showToast('💾 VideoKit 配置已保存并生效');
+    modal.classList.add('hidden');
+  });
+
+  // 启动后延迟 3 秒自动恢复文件夹监控（方案 3）
+  setTimeout(() => {
+    const cfg = state?.videoKit;
+    if (cfg && cfg.watchEnabled && cfg.watchRoot) {
+      window.deskAPI.vkSyncWatchFolders({
+        enabled: true,
+        watchRoot: cfg.watchRoot,
+        outputDir: cfg.outputDir || '',
+        port: cfg.port || 5080
+      });
+    }
+  }, 3000);
 })();

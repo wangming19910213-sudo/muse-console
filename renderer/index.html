@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Muse 多账号指挥台 v0.15.4</title>
+  <title>Muse 多账号指挥台 v0.15.5</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -21,7 +21,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-text">
           <div class="brand-title">Muse 指挥台</div>
-          <div class="brand-sub">v0.15.4 · 置顶与最新排序</div>
+          <div class="brand-sub">v0.15.5 · 置顶与最新排序</div>
         </div>
       </div>
 
@@ -38,6 +38,14 @@
         <div class="resource-row">
           <label for="autoSleepMinsInput">空闲自动休眠(分)</label>
           <input id="autoSleepMinsInput" type="number" min="0" max="120" value="15" class="mini-num-input" title="0 表示永不自动休眠" />
+        </div>
+        <div class="resource-row">
+          <label for="rollingWakeIntervalInput" title="夜间无人值守时，每隔多少分钟自动分批唤醒休眠组员巡检（0=关闭）">定时轮巡唤醒(分)</label>
+          <input id="rollingWakeIntervalInput" type="number" min="0" max="240" value="15" class="mini-num-input" title="0 表示关闭定时轮巡；建议 10-30 分钟" />
+        </div>
+        <div class="resource-row">
+          <label for="rollingWakeStayInput" title="每批轮巡唤醒后停留抓包多少秒再自动休眠">停留抓包时长(秒)</label>
+          <input id="rollingWakeStayInput" type="number" min="15" max="600" value="60" class="mini-num-input" title="每批唤醒后停留抓包秒数（建议 45-90 秒）" />
         </div>
         <div class="resource-actions">
           <button id="wakeCurrentGroupBtn" type="button" class="btn-secondary xs-btn">⚡ 唤醒当前组</button>
@@ -92,6 +100,7 @@
             <button id="modeToggleBtn" type="button" class="btn-ghost" title="切换黑天 / 白天底色">🌙 黑天模式</button>
             <button id="openThemeBtn" type="button" class="btn-secondary">🎨 主题与装饰</button>
             <button id="openBridgeBtn" type="button" class="btn-ghost" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
+            <button id="openVideoKitBtn" type="button" class="btn-ghost" title="VideoKit 本地网页服务器、Muse 参数桥接与监控文件夹自动压制">🎬 VideoKit剪辑</button>
             <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
             <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
             <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
@@ -252,6 +261,57 @@
                 <button id="leaderDailyReportBtn" type="button" class="btn-primary">📊 生成今日日报与巡检</button>
                 <button id="leaderInjectRosterBtn" type="button" class="btn-ghost">📋 同步组员名单</button>
               </div>
+            </div>
+
+            <div class="mini-card">
+              <div class="mini-card-title">
+                <span>🆘 沟通调度池（<code>[报告组长]</code> 聚合排队与防死循环）</span>
+                <label class="switch-label">
+                  <input id="reportLeaderEnabledToggle" type="checkbox" checked />
+                  <span>自动入池</span>
+                </label>
+              </div>
+              <p class="hint-text">
+                组员输出 <code>[报告组长] 问题</code> 后先入沟通池缓冲合并（防多人刷屏），自动唤醒组长并在尾部强注入 <code>@组员代号: 具体解决方法</code> 约束；默认<b>静默挂起组员</b>防来回客套死循环。
+              </p>
+              <div class="three-col-grid">
+                <div>
+                  <label class="field-label">触发前缀</label>
+                  <input id="reportLeaderTagInput" type="text" value="[报告组长]" placeholder="[报告组长]" />
+                </div>
+                <div>
+                  <label class="field-label">聚合缓冲(秒)</label>
+                  <input id="reportPoolBufferInput" type="number" min="0" max="120" value="15" title="多人同时求助时等待多少秒合并发送给组长" />
+                </div>
+                <div>
+                  <label class="field-label">单人冷却(分)</label>
+                  <input id="reportCooldownInput" type="number" min="1" max="120" value="10" title="同一组员多少分钟内仅允许上报一次" />
+                </div>
+              </div>
+              <label class="switch-label">
+                <input id="reportLeaderAckToggle" type="checkbox" />
+                <span>向组员发送静默指令回执（默认关闭，仅在卡片标注「⏳ 等待组长裁定」彻底防死循环）</span>
+              </label>
+
+              <!-- 沟通池实时待发队列 -->
+              <div class="comm-pool-box">
+                <div class="comm-pool-head">
+                  <span id="commPoolStatusText">📭 沟通池空闲（待报组长 0 · 待回传组员 0）</span>
+                  <div class="comm-pool-actions">
+                    <button id="commPoolFlushBtn" type="button" class="btn-secondary xs-btn" title="跳过缓冲倒计时立即合并发给组长">⚡ 立即上报组长</button>
+                    <button id="commPoolClearBtn" type="button" class="btn-ghost xs-btn">清空</button>
+                  </div>
+                </div>
+                <div id="commPoolList" class="comm-pool-list">
+                  <div class="muted">暂无排队中的求助或待回传指令</div>
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button id="leaderBroadcastReportRuleBtn" type="button" class="btn-secondary">📢 下发求助格式给全员</button>
+                <button id="leaderSaveReportCfgBtn" type="button" class="btn-ghost">💾 保存沟通池设置</button>
+              </div>
+              <div id="leaderReportLogBox" class="ai-preview hidden"></div>
             </div>
 
             <div class="mini-card">
@@ -1047,6 +1107,83 @@
 
   <div id="toast" class="toast hidden"></div>
 
+
+    <!-- VideoKit 本地剪辑桥接弹窗（方案 1 + 2 + 3） -->
+    <div id="videokitModal" class="modal hidden">
+      <div class="modal-card" style="max-width: 720px; width: 92vw; max-height: 88vh; overflow-y: auto;">
+        <div class="modal-header">
+          <h3>🎬 VideoKit 本地剪辑桥接（方案 1 + 2 + 3）</h3>
+          <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
+        </div>
+        <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
+          <div style="padding:10px 12px; border-radius:10px; background:rgba(99,102,241,0.08); border:1px solid rgba(99,102,241,0.22); font-size:12.5px; line-height:1.6;">
+            <strong>架构说明：</strong>所有字幕预设与字体库保留在本地 VideoKit（<code>localhost:5080</code>），指挥台无需重复导入。支持 <b>方案1（Chrome+Muse插件直连界面）</b>、<b>方案2（组员 Muse 输出 [VK渲染] 参数化调用）</b>、<b>方案3（监控文件夹自动压制）</b> 并行运行。
+          </div>
+
+          <!-- 方案 1：本地服务一键托管 -->
+          <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong>1️⃣ 本地网页服务器（方案 1 · 兼容原生 Chrome + Muse 插件）</strong>
+              <span id="vkServerStatusBadge" style="font-size:12px; padding:2px 8px; border-radius:999px; background:rgba(148,163,184,0.2);">检测中...</span>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center;">
+              <input id="vkSourceDirInput" type="text" placeholder="VideoKit 源码目录（如 /Users/xxx/Downloads/VideoKit-4.7.10）" style="flex:1;" />
+              <button id="vkSelectSourceDirBtn" type="button" class="btn-secondary">选择目录</button>
+              <input id="vkPortInput" type="number" value="5080" style="width:76px;" title="本地端口" />
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="vkStartServerBtn" type="button" class="btn-primary">▶ 一键启动本地服务</button>
+              <button id="vkStopServerBtn" type="button" class="btn-ghost">⏹ 停止服务</button>
+              <button id="vkOpenExternalBtn" type="button" class="btn-secondary">🌐 用 Chrome 打开 5080</button>
+              <button id="vkOpenViewerBtn" type="button" class="btn-ghost">🪟 内置窗口预览</button>
+              <button id="vkFetchPresetsBtn" type="button" class="btn-ghost">🔄 拉取实时预设</button>
+            </div>
+            <div id="vkPresetPreviewBox" style="margin-top:8px; font-size:12px; opacity:0.85; max-height:70px; overflow-y:auto;"></div>
+          </div>
+
+          <!-- 方案 2：Muse 指令参数桥接 -->
+          <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong>2️⃣ Muse 指令参数桥接（方案 2 · 支持颜色/字号/位置微调）</strong>
+              <label style="font-size:12.5px;"><input id="vkBridgeEnabledToggle" type="checkbox" /> 启用指令自动渲染</label>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center;">
+              <span style="font-size:12px;">触发标签：</span>
+              <input id="vkTriggerTagInput" type="text" value="[VK渲染]" style="width:110px;" />
+              <input id="vkOutputDirInput" type="text" placeholder="成品输出 / Google Drive 同步目录" style="flex:1;" />
+              <button id="vkSelectOutputDirBtn" type="button" class="btn-secondary">选择目录</button>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+              <label style="font-size:12px;"><input id="vkAutoReplyToggle" type="checkbox" checked /> 压制完成后自动回复组员 Muse</label>
+            </div>
+            <input id="vkReplyTemplateInput" type="text" style="width:100%;" placeholder="自动回复模板" value="✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。" />
+            <div style="margin-top:6px; font-size:11.5px; opacity:0.75;">
+              支持格式：<code>[VK渲染] {"video":"/路径/01.mp4","preset":"金色羽毛","fontSize":68,"color":"#FFE600","srt":"/路径/01.srt"}</code> 或 <code>[VK渲染] /路径/01.mp4 | 金色羽毛 | /路径/01.srt</code>
+            </div>
+          </div>
+
+          <!-- 方案 3：监控文件夹自动压制 -->
+          <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong>3️⃣ 监控文件夹自动压制（方案 3 · 丢入视频+同名SRT自动出片）</strong>
+              <label style="font-size:12.5px;"><input id="vkWatchEnabledToggle" type="checkbox" /> 启用后台文件夹监控</label>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input id="vkWatchRootInput" type="text" placeholder="监控根目录（其下每个子文件夹名即 VideoKit 预设名）" style="flex:1;" />
+              <button id="vkSelectWatchRootBtn" type="button" class="btn-secondary">选择目录</button>
+            </div>
+            <div style="margin-top:6px; font-size:11.5px; opacity:0.75;">
+              用法：在监控根目录下建子文件夹（如 <code>金色羽毛</code>），只要往里丢入 <code>01.mp4</code> + <code>01.srt</code>，后台每 6 秒自动压制并移至成品目录，源文件归档到 <code>_已处理</code>。
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:flex-end; gap:10px;">
+            <button id="vkSaveBtn" type="button" class="btn-primary">💾 保存 VideoKit 配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
   <script src="app.js"></script>
-</body>
+  </body>
 </html>

@@ -1027,3 +1027,63 @@ body.light-mode .mark-all-read-btn {
 body.light-mode .mark-all-read-btn:hover {
   color: #7f1d1d !important;
 }
+
+
+/* ================= 沟通调度池 & 等待组长裁定徽章 ================= */
+.comm-pool-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.comm-pool-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.comm-pool-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.comm-pool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 135px;
+  overflow-y: auto;
+  font-size: 11.5px;
+}
+.comm-pool-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(148, 163, 184, 0.08);
+  border-left: 3px solid var(--amber);
+}
+.comm-pool-item.is-reply {
+  border-left-color: var(--sky);
+}
+.waiting-leader-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fbbf24;
+  font-weight: 600;
+}
+body.light-mode .waiting-leader-badge {
+  color: #b45309;
+}
