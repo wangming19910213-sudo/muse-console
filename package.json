@@ -1,6 +1,6 @@
 {
   "name": "muse-desk-console",
-  "version": "0.15.6",
+  "version": "0.15.7",
   "description": "Muse 多账号指挥台桌面版（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
