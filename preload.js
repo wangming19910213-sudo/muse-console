@@ -20,5 +20,13 @@ contextBridge.exposeInMainWorld('deskAPI', {
   vkStopServer: () => ipcRenderer.invoke('videokit:stopServer'),
   vkFetchPresets: (payload) => ipcRenderer.invoke('videokit:fetchPresets', payload),
   vkRenderTask: (payload) => ipcRenderer.invoke('videokit:renderTask', payload),
-  vkSyncWatchFolders: (payload) => ipcRenderer.invoke('videokit:syncWatchFolders', payload)
+  vkSyncWatchFolders: (payload) => ipcRenderer.invoke('videokit:syncWatchFolders', payload),
+  vkScanWatchNow: (payload) => ipcRenderer.invoke('videokit:scanWatchNow', payload),
+  vkGetLogs: () => ipcRenderer.invoke('videokit:getLogs'),
+  vkClearLogs: () => ipcRenderer.invoke('videokit:clearLogs'),
+  onVkLog: (cb) => {
+    const handler = (_event, entry) => cb(entry);
+    ipcRenderer.on('videokit:log', handler);
+    return () => ipcRenderer.removeListener('videokit:log', handler);
+  }
 });

@@ -957,14 +957,37 @@ ipcMain.handle('system:clearWebCache', async (_event, partitions) => {
 });
 
 
-/* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3） ================= */
+/* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3 · v0.15.6 本地直连版） ================= */
 const { spawn } = require('child_process');
 const httpMod = require('http');
 
 let vkServerProc = null;
 let vkWatchTimer = null;
 let vkWatchBusy = false;
+let vkWatchLastConfig = null;
 const vkProcessedFiles = new Set();
+const vkFailedCooldown = new Map();
+const vkMissingSrtNotified = new Set();
+const vkLogs = [];
+
+function pushVkLog(level, msg) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const entry = {
+    time: `${hh}:${mm}:${ss}`,
+    level: level || 'info',
+    message: String(msg || '')
+  };
+  vkLogs.push(entry);
+  if (vkLogs.length > 150) vkLogs.shift();
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('videokit:log', entry);
+    }
+  } catch (_) {}
+}
 
 function vkHttpRequest(port, reqPath, method = 'GET', bodyObj = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
@@ -994,84 +1017,504 @@ function vkHttpRequest(port, reqPath, method = 'GET', bodyObj = null, timeoutMs 
     );
     req.on('error', reject);
     req.on('timeout', () => {
-      req.destroy(new Error('VideoKit 请求超时'));
+      req.destroy(new Error(`VideoKit 请求超时 (${Math.round(timeoutMs / 1000)}s)`));
     });
     if (payloadStr) req.write(payloadStr);
     req.end();
   });
 }
 
-function vkDownloadFile(urlStr, destPath) {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(urlStr);
-    const req = httpMod.get(
-      { hostname: parsed.hostname, port: parsed.port || 5080, path: parsed.pathname + parsed.search },
-      (res) => {
-        if (res.statusCode !== 200) {
-          reject(new Error(`下载渲染结果失败: HTTP ${res.statusCode}`));
-          return;
-        }
-        const ws = fs.createWriteStream(destPath);
-        res.pipe(ws);
-        ws.on('finish', () => {
-          ws.close();
-          resolve(destPath);
-        });
-        ws.on('error', reject);
-      }
-    );
-    req.on('error', reject);
-  });
+function parseSrtToSegments(srtContent) {
+  const clean = String(srtContent || '').replace(/^\uFEFF/, '').trim();
+  if (!clean) return [];
+  const blocks = clean.split(/\r?\n\s*\r?\n/);
+  const toSec = (h, m, s, ms) => (+h) * 3600 + (+m) * 60 + (+s) + (+String(ms).padEnd(3, '0').slice(0, 3)) / 1000;
+  const segments = [];
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) continue;
+    let timeIdx = lines.findIndex((l) => /\d+:\d+:\d+[,.]\d+\s*-->\s*\d+:\d+:\d+[,.]\d+/.test(l));
+    if (timeIdx === -1) continue;
+    const m = lines[timeIdx].match(/(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)/);
+    if (!m) continue;
+    const text = lines.slice(timeIdx + 1).join('\n').trim();
+    if (!text) continue;
+    segments.push({
+      start: toSec(m[1], m[2], m[3], m[4]),
+      end: toSec(m[5], m[6], m[7], m[8]),
+      text
+    });
+  }
+  return segments;
 }
 
-async function runVideoKitRenderJob({ port = 5080, videoPath, srtPath, srtText, preset, outputDir, outputName, overrides = {} }) {
-  const p = Number(port) || 5080;
-  let finalSrt = srtText || '';
-  if (!finalSrt && srtPath && fs.existsSync(srtPath)) {
-    finalSrt = fs.readFileSync(srtPath, 'utf-8');
-  }
-  const body = {
-    videoPath,
-    preset: preset || '',
-    subtitlePreset: preset || '',
-    srtPath: srtPath || '',
-    srtText: finalSrt,
-    ...overrides
-  };
-  const created = await vkHttpRequest(p, '/api/canva/render', 'POST', body, 30000);
-  if (created.status < 200 || created.status >= 300 || !created.json) {
-    throw new Error(created.json?.error || `VideoKit 渲染请求失败 (HTTP ${created.status})`);
-  }
-  const jobId = created.json.jobId || created.json.id;
-  if (!jobId) {
-    return { ok: true, raw: created.json };
-  }
-  // 轮询任务状态（最长 8 分钟）
-  const deadline = Date.now() + 8 * 60 * 1000;
-  let lastJob = null;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 2000));
-    const st = await vkHttpRequest(p, `/api/canva/jobs/${encodeURIComponent(jobId)}`, 'GET', null, 10000);
-    lastJob = st.json || {};
-    const status = String(lastJob.status || '').toLowerCase();
-    if (status === 'completed' || status === 'done' || status === 'succeeded') {
-      const outDir = outputDir && fs.existsSync(outputDir) ? outputDir : (videoPath ? path.dirname(videoPath) : os.homedir());
-      fs.mkdirSync(outDir, { recursive: true });
-      const baseName = outputName || `${path.basename(videoPath || 'vk_out', path.extname(videoPath || '.mp4'))}_vk_${Date.now()}.mp4`;
-      const destPath = path.join(outDir, baseName);
-      if (lastJob.outputPath && fs.existsSync(lastJob.outputPath)) {
-        fs.copyFileSync(lastJob.outputPath, destPath);
-      } else if (lastJob.outputUrl) {
-        await vkDownloadFile(lastJob.outputUrl, destPath);
+function findFileInDirs(fileNameOrPath, searchDirs = [], maxDepth = 3) {
+  const raw = String(fileNameOrPath || '').trim();
+  if (!raw) return '';
+  if (fs.existsSync(raw) && fs.statSync(raw).isFile()) return raw;
+  const baseName = path.basename(raw);
+  if (!baseName) return '';
+
+  const visited = new Set();
+  const walk = (dir, depth) => {
+    if (!dir || depth > maxDepth || visited.has(dir)) return '';
+    visited.add(dir);
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return '';
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || ent.name === '_已处理') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isFile() && ent.name.toLowerCase() === baseName.toLowerCase()) {
+        return full;
       }
-      return { ok: true, jobId, filePath: destPath, filename: baseName, job: lastJob };
     }
-    if (status === 'failed' || status === 'error') {
-      throw new Error(lastJob.error || 'VideoKit 渲染失败');
+    for (const ent of entries) {
+      if (ent.isDirectory() && !ent.name.startsWith('.') && ent.name !== '_已处理') {
+        const hit = walk(path.join(dir, ent.name), depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return '';
+  };
+
+  for (const d of searchDirs) {
+    if (d && fs.existsSync(d)) {
+      const found = walk(d, 0);
+      if (found) return found;
     }
   }
-  throw new Error('VideoKit 渲染超时');
+  return '';
 }
+
+async function loadVideoKitCustomPresets(port, sourceDir = '') {
+  const customMap = new Map();
+  const registerItem = (name, obj, sourceLabel) => {
+    const cleanName = String(name || obj?.name || obj?.label || obj?.title || '').trim();
+    if (!cleanName || !obj || typeof obj !== 'object') return;
+    customMap.set(cleanName.toLowerCase(), {
+      name: cleanName,
+      presetId: obj.preset || obj.presetId || obj.basePreset || obj.id || '',
+      style: obj.style || obj.subtitle || obj.config || obj,
+      source: sourceLabel
+    });
+  };
+
+  const inspectJsonPayload = (rawObj, sourceLabel) => {
+    if (!rawObj) return;
+    if (Array.isArray(rawObj)) {
+      for (const item of rawObj) {
+        if (item && typeof item === 'object') {
+          registerItem(item.name || item.label || item.title || item.id, item, sourceLabel);
+        }
+      }
+      return;
+    }
+    if (typeof rawObj === 'object') {
+      if (Array.isArray(rawObj.presets)) inspectJsonPayload(rawObj.presets, sourceLabel);
+      if (Array.isArray(rawObj.items)) inspectJsonPayload(rawObj.items, sourceLabel);
+      for (const [k, v] of Object.entries(rawObj)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          registerItem(v.name || v.label || k, v, sourceLabel);
+        }
+      }
+    }
+  };
+
+  // 1) 通过 VideoKit Web Bridge RPC 尝试读取持久化预设
+  const candidateKeys = [
+    'reels_custom_presets',
+    'custom_presets',
+    'subtitle_presets',
+    'user_presets',
+    'presets',
+    'saved_presets',
+    'reels_presets',
+    'reels_subtitle_presets',
+    'my_presets'
+  ];
+  for (const key of candidateKeys) {
+    try {
+      const res = await vkHttpRequest(port, '/api/web-bridge/rpc', 'POST', {
+        method: 'readPersistentPreset',
+        params: { key }
+      }, 3000);
+      if (res.status === 200 && res.json?.ok && typeof res.json.result === 'string' && res.json.result.trim() && res.json.result.trim() !== '{}') {
+        const parsed = JSON.parse(res.json.result);
+        inspectJsonPayload(parsed, `VideoKit持久化(${key})`);
+      }
+    } catch (_) {}
+  }
+
+  // 2) 扫描本地常见 VideoKit presets 目录里的 .json 文件
+  const candidateDirs = [];
+  if (sourceDir) {
+    candidateDirs.push(path.join(sourceDir, 'presets'), path.join(sourceDir, 'userData', 'presets'));
+  }
+  const home = os.homedir();
+  if (process.platform === 'darwin') {
+    candidateDirs.push(
+      path.join(home, 'Library', 'Application Support', 'VideoKit', 'presets'),
+      path.join(home, 'Library', 'Application Support', 'videokit', 'presets'),
+      path.join(home, '.videokit', 'presets')
+    );
+  } else if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    candidateDirs.push(
+      path.join(appData, 'VideoKit', 'presets'),
+      path.join(appData, 'videokit', 'presets'),
+      path.join(home, '.videokit', 'presets')
+    );
+  }
+  for (const dir of candidateDirs) {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'));
+          const base = f.replace(/\.json$/i, '');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.fontSize || parsed.fontFamily || parsed.color || parsed.style || parsed.subtitle)) {
+            registerItem(parsed.name || base, parsed, `本地预设文件(${f})`);
+          } else {
+            inspectJsonPayload(parsed, `本地预设文件(${f})`);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  return customMap;
+}
+
+async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDir = '') {
+  const wanted = String(rawPresetName || '').trim();
+  const wantedLower = wanted.toLowerCase();
+
+  // 优先级 1：指挥台内置「字幕配方库」（100% 精准复刻自定义字号/颜色/自建预设）
+  if (wanted && Array.isArray(recipes)) {
+    const hit = recipes.find((r) => String(r?.name || '').trim().toLowerCase() === wantedLower);
+    if (hit) {
+      let recipeStyle = {};
+      if (hit.style && typeof hit.style === 'object') {
+        recipeStyle = { ...hit.style };
+      } else if (typeof hit.styleJson === 'string' && hit.styleJson.trim()) {
+        try {
+          recipeStyle = JSON.parse(hit.styleJson);
+        } catch (_) {}
+      }
+      const baseId = String(hit.basePreset || '').trim();
+      return {
+        presetId: baseId && !baseId.startsWith('sc-') && !baseId.startsWith('ov-') ? baseId : undefined,
+        scrollPresetId: baseId.startsWith('sc-') ? baseId : undefined,
+        overlayPresetId: baseId.startsWith('ov-') ? baseId : undefined,
+        style: recipeStyle,
+        matchedSource: `指挥台配方「${hit.name}」${baseId ? ` (底层:${baseId})` : ''}`
+      };
+    }
+  }
+
+  // 优先级 2：VideoKit 本地持久化自定义预设（如在网页里保存的「思念-01」）
+  if (wanted) {
+    try {
+      const customMap = await loadVideoKitCustomPresets(port, sourceDir);
+      const hitCustom = customMap.get(wantedLower);
+      if (hitCustom) {
+        const cleanStyle = { ...(hitCustom.style || {}) };
+        delete cleanStyle.name;
+        delete cleanStyle.label;
+        delete cleanStyle.id;
+        const baseId = String(hitCustom.presetId || '').trim();
+        return {
+          presetId: baseId && baseId !== wanted && !baseId.startsWith('sc-') && !baseId.startsWith('ov-') ? baseId : undefined,
+          scrollPresetId: baseId.startsWith('sc-') ? baseId : undefined,
+          overlayPresetId: baseId.startsWith('ov-') ? baseId : undefined,
+          style: cleanStyle,
+          matchedSource: `${hitCustom.source}「${hitCustom.name}」`
+        };
+      }
+    } catch (_) {}
+  }
+
+  // 优先级 3：VideoKit 内置预设（支持 se-01 / sub-01 / sc-01 或中文显示名自动映射）
+  if (wanted) {
+    try {
+      const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
+      if (res.status === 200 && res.json) {
+        const buckets = [
+          { map: res.json.subtitle_presets || {}, kind: 'subtitle' },
+          { map: res.json.scroll_presets || {}, kind: 'scroll' },
+          { map: res.json.overlay_presets || {}, kind: 'overlay' }
+        ];
+        // 先精确匹配 ID
+        for (const b of buckets) {
+          for (const [id, meta] of Object.entries(b.map)) {
+            if (id.toLowerCase() === wantedLower) {
+              return {
+                presetId: b.kind === 'subtitle' ? id : undefined,
+                scrollPresetId: b.kind === 'scroll' ? id : undefined,
+                overlayPresetId: b.kind === 'overlay' ? id : undefined,
+                style: {},
+                matchedSource: `内置编号 ${id}${meta?.name ? ` (${meta.name})` : ''}`
+              };
+            }
+          }
+        }
+        // 再匹配中文显示名 / label / title
+        for (const b of buckets) {
+          for (const [id, meta] of Object.entries(b.map)) {
+            const labels = [meta?.name, meta?.label, meta?.title, meta?.displayName, meta?.cnName]
+              .filter(Boolean)
+              .map((s) => String(s).trim().toLowerCase());
+            if (labels.includes(wantedLower)) {
+              return {
+                presetId: b.kind === 'subtitle' ? id : undefined,
+                scrollPresetId: b.kind === 'scroll' ? id : undefined,
+                overlayPresetId: b.kind === 'overlay' ? id : undefined,
+                style: {},
+                matchedSource: `内置中文名自动映射「${wanted}」→ ${id}`
+              };
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 兜底：直接原样传入（若未指定则使用 se-01）
+  const fallbackId = wanted || 'se-01';
+  return {
+    presetId: !fallbackId.startsWith('sc-') && !fallbackId.startsWith('ov-') ? fallbackId : undefined,
+    scrollPresetId: fallbackId.startsWith('sc-') ? fallbackId : undefined,
+    overlayPresetId: fallbackId.startsWith('ov-') ? fallbackId : undefined,
+    style: {},
+    matchedSource: wanted ? `直接传参「${wanted}」(未在配方库/内置列表中命中)` : '默认 se-01'
+  };
+}
+
+async function runVideoKitRenderJob({
+  port = 5080,
+  videoPath,
+  srtPath,
+  srtText,
+  preset,
+  outputDir,
+  outputName,
+  syncDir = '',
+  watchRoot = '',
+  sourceDir = '',
+  recipes = [],
+  overrides = {}
+}) {
+  const p = Number(port) || 5080;
+  const searchDirs = [syncDir, watchRoot, outputDir].filter(Boolean);
+
+  // 1) 解析本地真实视频路径（兼容纯文件名或云端虚拟路径自动按文件名匹配本地 Google Drive 目录）
+  const resolvedVideo = findFileInDirs(videoPath, searchDirs, 3);
+  if (!resolvedVideo) {
+    const errMsg = `本地未找到视频文件：${videoPath}（请确认已同步到本地 Google Drive 目录）`;
+    pushVkLog('error', errMsg);
+    throw new Error(errMsg);
+  }
+
+  // 2) 解析字幕（支持直接传 srtText、传 srtPath、或自动匹配同目录下同名 .srt）
+  let finalSrtText = String(srtText || '');
+  let resolvedSrt = '';
+  if (!finalSrtText) {
+    if (srtPath) {
+      resolvedSrt = findFileInDirs(srtPath, [path.dirname(resolvedVideo), ...searchDirs], 3);
+    }
+    if (!resolvedSrt) {
+      const sameDirSrt = resolvedVideo.replace(/\.[^.]+$/, '.srt');
+      if (fs.existsSync(sameDirSrt)) resolvedSrt = sameDirSrt;
+    }
+    if (resolvedSrt && fs.existsSync(resolvedSrt)) {
+      finalSrtText = fs.readFileSync(resolvedSrt, 'utf-8');
+    }
+  }
+
+  const segments = parseSrtToSegments(finalSrtText);
+  if (segments.length === 0) {
+    const errMsg = `未解析到有效 SRT 字幕内容（文件：${resolvedSrt || srtPath || '未提供'}）`;
+    pushVkLog('error', errMsg);
+    throw new Error(errMsg);
+  }
+
+  // 3) 解析预设（配方库 > VideoKit自定义持久化 > 内置编号/中文名）
+  const resolvedPreset = await resolveVideoKitPreset(p, preset, recipes, sourceDir);
+
+  // 4) 合并样式覆盖（配方样式 + 单次指令微调）
+  const {
+    targetWidth,
+    width,
+    fps,
+    bgVolume,
+    voicePath,
+    voiceVolume,
+    bgmPath,
+    bgmVolume,
+    intro,
+    intro_preset,
+    intro_style,
+    scroll_title,
+    scroll_text,
+    title_text,
+    body_text,
+    footer_text,
+    ...styleOverrides
+  } = overrides || {};
+  const mergedStyle = { ...(resolvedPreset.style || {}), ...(styleOverrides || {}) };
+
+  // 5) 输出路径
+  const outDir = outputDir && String(outputDir).trim()
+    ? String(outputDir).trim()
+    : path.join(path.dirname(resolvedVideo), '_成品输出');
+  fs.mkdirSync(outDir, { recursive: true });
+  const safePresetTag = String(preset || resolvedPreset.presetId || 'vk').replace(/[\\/:*?"<>|]/g, '_');
+  const baseName = outputName || `${path.basename(resolvedVideo, path.extname(resolvedVideo))}_${safePresetTag}.mp4`;
+  const destPath = path.join(outDir, baseName);
+
+  const rpcParams = {
+    requestId: `muse-${Date.now()}`,
+    backgroundPath: resolvedVideo,
+    outputPath: destPath,
+    targetWidth: Number(targetWidth || width) === 1080 ? 1080 : 720,
+    fps: [24, 25, 30].includes(Number(fps)) ? Number(fps) : 30,
+    bgVolume: Number.isFinite(Number(bgVolume)) ? Number(bgVolume) : 1,
+    showSubtitle: true,
+    segments,
+    style: mergedStyle
+  };
+  if (resolvedPreset.presetId) rpcParams.preset = resolvedPreset.presetId;
+  if (resolvedPreset.scrollPresetId) rpcParams.scroll_preset = resolvedPreset.scrollPresetId;
+  if (resolvedPreset.overlayPresetId) rpcParams.overlay_group_preset = resolvedPreset.overlayPresetId;
+  if (voicePath) rpcParams.voicePath = voicePath;
+  if (Number.isFinite(Number(voiceVolume))) rpcParams.voiceVolume = Number(voiceVolume);
+  if (bgmPath) rpcParams.bgmPath = bgmPath;
+  if (Number.isFinite(Number(bgmVolume))) rpcParams.bgmVolume = Number(bgmVolume);
+  if (intro !== undefined) rpcParams.intro = intro;
+  if (intro_preset !== undefined) rpcParams.intro_preset = intro_preset;
+  if (intro_style !== undefined) rpcParams.intro_style = intro_style;
+  if (scroll_title !== undefined) rpcParams.scroll_title = scroll_title;
+  if (scroll_text !== undefined) rpcParams.scroll_text = scroll_text;
+  if (title_text !== undefined) rpcParams.title_text = title_text;
+  if (body_text !== undefined) rpcParams.body_text = body_text;
+  if (footer_text !== undefined) rpcParams.footer_text = footer_text;
+
+  pushVkLog(
+    'info',
+    `🎬 开始压制 ${path.basename(resolvedVideo)}（${segments.length} 条字幕）｜预设匹配：${resolvedPreset.matchedSource}`
+  );
+
+  // 直接调用 VideoKit 本地核心渲染 RPC（最长等待 10 分钟）
+  const resp = await vkHttpRequest(
+    p,
+    '/api/web-bridge/rpc',
+    'POST',
+    { method: 'isolatedWysiwygExport', params: rpcParams },
+    10 * 60 * 1000
+  );
+
+  if (resp.status < 200 || resp.status >= 300 || !resp.json || !resp.json.ok) {
+    const errText = resp.json?.error || `VideoKit 渲染接口返回异常 (HTTP ${resp.status})`;
+    pushVkLog('error', `❌ 压制失败：${errText}`);
+    throw new Error(errText);
+  }
+
+  const finalPath = resp.json.result?.outputPath || destPath;
+  const finalName = path.basename(finalPath);
+  pushVkLog('ok', `✅ 压制完成 → ${finalPath}（引擎：${resp.json.result?.engine || 'auto'}）`);
+
+  return {
+    ok: true,
+    filePath: finalPath,
+    filename: finalName,
+    matchedSource: resolvedPreset.matchedSource,
+    engine: resp.json.result?.engine || 'auto'
+  };
+}
+
+async function scanWatchFoldersOnce(cfg) {
+  if (vkWatchBusy) return { ok: true, skipped: true };
+  if (!cfg || !cfg.enabled || !cfg.watchRoot || !fs.existsSync(cfg.watchRoot)) {
+    return { ok: false, message: '监控未启用或监控目录不存在' };
+  }
+  vkWatchBusy = true;
+  let processedCount = 0;
+  try {
+    const entries = fs.readdirSync(cfg.watchRoot, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith('_') || ent.name.startsWith('.')) continue;
+      const presetName = ent.name;
+      const subDir = path.join(cfg.watchRoot, presetName);
+      let files = [];
+      try {
+        files = fs.readdirSync(subDir);
+      } catch (_) {
+        continue;
+      }
+      const videos = files.filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f) && !f.startsWith('.'));
+      for (const vf of videos) {
+        const fullVideo = path.join(subDir, vf);
+        if (vkProcessedFiles.has(fullVideo)) continue;
+        const retryAt = vkFailedCooldown.get(fullVideo) || 0;
+        if (Date.now() < retryAt) continue;
+
+        const base = vf.replace(/\.[^.]+$/, '');
+        const srtCandidate = path.join(subDir, `${base}.srt`);
+        if (!fs.existsSync(srtCandidate)) {
+          if (!vkMissingSrtNotified.has(fullVideo)) {
+            vkMissingSrtNotified.add(fullVideo);
+            pushVkLog('warn', `⏳ 发现视频 ${presetName}/${vf}，正在等待同名字幕 ${base}.srt...`);
+          }
+          continue;
+        }
+        vkMissingSrtNotified.delete(fullVideo);
+        vkProcessedFiles.add(fullVideo);
+        try {
+          const res = await runVideoKitRenderJob({
+            port: cfg.port || 5080,
+            videoPath: fullVideo,
+            srtPath: srtCandidate,
+            preset: presetName,
+            outputDir: cfg.outputDir || path.join(cfg.watchRoot, '_成品输出'),
+            outputName: `${base}_${presetName}.mp4`,
+            watchRoot: cfg.watchRoot,
+            sourceDir: cfg.sourceDir || '',
+            recipes: cfg.recipes || []
+          });
+          if (res && res.ok) {
+            processedCount += 1;
+            const doneDir = path.join(subDir, '_已处理');
+            fs.mkdirSync(doneDir, { recursive: true });
+            try { fs.renameSync(fullVideo, path.join(doneDir, vf)); } catch (_) {}
+            try { fs.renameSync(srtCandidate, path.join(doneDir, `${base}.srt`)); } catch (_) {}
+            vkProcessedFiles.delete(fullVideo);
+            vkFailedCooldown.delete(fullVideo);
+          }
+        } catch (err) {
+          vkProcessedFiles.delete(fullVideo);
+          vkFailedCooldown.set(fullVideo, Date.now() + 30 * 1000);
+          pushVkLog('error', `❌ 监控任务 [${presetName}/${vf}] 失败（30秒后自动重试）：${err.message || err}`);
+        }
+      }
+    }
+  } catch (err) {
+    pushVkLog('error', `❌ 扫描监控目录异常：${err.message || err}`);
+  } finally {
+    vkWatchBusy = false;
+  }
+  return { ok: true, processedCount };
+}
+
+ipcMain.handle('videokit:getLogs', async () => ({ ok: true, logs: vkLogs }));
+ipcMain.handle('videokit:clearLogs', async () => {
+  vkLogs.length = 0;
+  return { ok: true };
+});
 
 ipcMain.handle('videokit:status', async (_event, payload = {}) => {
   const port = Number(payload.port) || 5080;
@@ -1100,12 +1543,15 @@ ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
   try {
     const health = await vkHttpRequest(port, '/api/health', 'GET', null, 1500);
     if (health.status === 200) {
+      pushVkLog('info', `🟢 检测到 VideoKit 已在 localhost:${port} 运行`);
       return { ok: true, alreadyRunning: true, port, message: `VideoKit 本地服务已在 ${port} 端口运行` };
     }
   } catch (_) {}
 
   if (!sourceDir || !fs.existsSync(path.join(sourceDir, 'bin', 'videokit-web-server.cjs'))) {
-    return { ok: false, message: '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录' };
+    const msg = '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录';
+    pushVkLog('error', msg);
+    return { ok: false, message: msg };
   }
 
   if (vkServerProc && !vkServerProc.killed) {
@@ -1124,6 +1570,7 @@ ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
   };
   delete env.ELECTRON_RUN_AS_NODE;
 
+  pushVkLog('info', `🚀 正在启动本地 VideoKit 服务（端口 ${port}）...`);
   vkServerProc = spawn(nodeBin, ['bin/videokit-web-server.cjs'], {
     cwd: sourceDir,
     env,
@@ -1134,16 +1581,17 @@ ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
     vkServerProc = null;
   });
 
-  // 等待最多 8 秒确认端口就绪
   for (let i = 0; i < 16; i += 1) {
     await new Promise((r) => setTimeout(r, 500));
     try {
       const h = await vkHttpRequest(port, '/api/health', 'GET', null, 1000);
       if (h.status === 200) {
+        pushVkLog('ok', `✅ VideoKit 本地服务已启动（http://localhost:${port}）`);
         return { ok: true, port, message: `VideoKit 本地服务已启动（http://localhost:${port}）` };
       }
     } catch (_) {}
   }
+  pushVkLog('error', '❌ VideoKit 服务启动超时');
   return { ok: false, message: 'VideoKit 服务启动超时，请确认该目录已运行过 npm install 与 npm run build:web' };
 });
 
@@ -1151,6 +1599,7 @@ ipcMain.handle('videokit:stopServer', async () => {
   if (vkServerProc && !vkServerProc.killed) {
     try { vkServerProc.kill(); } catch (_) {}
     vkServerProc = null;
+    pushVkLog('info', '⏹ 已停止由指挥台托管的 VideoKit 本地服务');
     return { ok: true, message: '已停止由指挥台托管的 VideoKit 本地服务' };
   }
   return { ok: true, message: '当前没有由指挥台启动的 VideoKit 服务' };
@@ -1158,10 +1607,13 @@ ipcMain.handle('videokit:stopServer', async () => {
 
 ipcMain.handle('videokit:fetchPresets', async (_event, payload = {}) => {
   const port = Number(payload.port) || 5080;
+  const sourceDir = String(payload.sourceDir || '').trim();
   try {
     const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
     if (res.status === 200 && res.json) {
-      return { ok: true, presets: res.json };
+      const customMap = await loadVideoKitCustomPresets(port, sourceDir);
+      const customNames = Array.from(customMap.values()).map((x) => x.name);
+      return { ok: true, presets: res.json, customNames };
     }
     return { ok: false, message: `拉取预设失败 (HTTP ${res.status})` };
   } catch (err) {
@@ -1186,56 +1638,43 @@ ipcMain.handle('videokit:syncWatchFolders', async (_event, payload = {}) => {
   const watchRoot = String(payload.watchRoot || '').trim();
   const outputDir = String(payload.outputDir || '').trim();
   const port = Number(payload.port) || 5080;
+  const sourceDir = String(payload.sourceDir || '').trim();
+  const recipes = Array.isArray(payload.recipes) ? payload.recipes : [];
+
+  vkWatchLastConfig = { enabled, watchRoot, outputDir, port, sourceDir, recipes };
 
   if (!enabled || !watchRoot || !fs.existsSync(watchRoot)) {
+    if (enabled && watchRoot && !fs.existsSync(watchRoot)) {
+      pushVkLog('error', `⚠️ 监控根目录不存在：${watchRoot}`);
+    }
     return { ok: true, active: false };
   }
 
-  vkWatchTimer = setInterval(async () => {
-    if (vkWatchBusy) return;
-    vkWatchBusy = true;
-    try {
-      const entries = fs.readdirSync(watchRoot, { withFileTypes: true });
-      for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name.startsWith('_') || ent.name.startsWith('.')) continue;
-        const presetName = ent.name;
-        const subDir = path.join(watchRoot, presetName);
-        const files = fs.readdirSync(subDir);
-        const videos = files.filter((f) => /\.(mp4|mov|mkv|webm)$/i.test(f) && !f.startsWith('.'));
-        for (const vf of videos) {
-          const fullVideo = path.join(subDir, vf);
-          if (vkProcessedFiles.has(fullVideo)) continue;
-          const base = vf.replace(/\.[^.]+$/, '');
-          const srtCandidate = path.join(subDir, `${base}.srt`);
-          if (!fs.existsSync(srtCandidate)) continue;
-          vkProcessedFiles.add(fullVideo);
-          try {
-            const res = await runVideoKitRenderJob({
-              port,
-              videoPath: fullVideo,
-              srtPath: srtCandidate,
-              preset: presetName,
-              outputDir: outputDir || path.join(watchRoot, '_成品输出'),
-              outputName: `${base}_${presetName}.mp4`
-            });
-            if (res && res.ok) {
-              const doneDir = path.join(subDir, '_已处理');
-              fs.mkdirSync(doneDir, { recursive: true });
-              try { fs.renameSync(fullVideo, path.join(doneDir, vf)); } catch (_) {}
-              try { fs.renameSync(srtCandidate, path.join(doneDir, `${base}.srt`)); } catch (_) {}
-            }
-          } catch (_) {
-            vkProcessedFiles.delete(fullVideo);
-          }
-        }
-      }
-    } catch (_) {
-    } finally {
-      vkWatchBusy = false;
-    }
+  pushVkLog('info', `👀 后台监控已启用：${watchRoot}（每 6 秒巡检一次）`);
+  // 保存后立即执行一次扫描，不用干等
+  setTimeout(() => {
+    scanWatchFoldersOnce(vkWatchLastConfig);
+  }, 300);
+
+  vkWatchTimer = setInterval(() => {
+    scanWatchFoldersOnce(vkWatchLastConfig);
   }, 6000);
 
   return { ok: true, active: true, watchRoot };
+});
+
+ipcMain.handle('videokit:scanWatchNow', async (_event, payload = {}) => {
+  const cfg = {
+    enabled: true,
+    watchRoot: String(payload.watchRoot || vkWatchLastConfig?.watchRoot || '').trim(),
+    outputDir: String(payload.outputDir || vkWatchLastConfig?.outputDir || '').trim(),
+    port: Number(payload.port || vkWatchLastConfig?.port) || 5080,
+    sourceDir: String(payload.sourceDir || vkWatchLastConfig?.sourceDir || '').trim(),
+    recipes: Array.isArray(payload.recipes) ? payload.recipes : (vkWatchLastConfig?.recipes || [])
+  };
+  vkFailedCooldown.clear();
+  pushVkLog('info', `🔍 手动触发扫描：${cfg.watchRoot || '未选择目录'}`);
+  return await scanWatchFoldersOnce(cfg);
 });
 
 app.on('before-quit', () => {
