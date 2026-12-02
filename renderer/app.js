@@ -7239,7 +7239,7 @@ function autoWakeConfiguredAccounts() {
 })();
 
 
-/* ================= VideoKit 本地剪辑桥接（方案 1 + 2 + 3） ================= */
+/* ================= VideoKit 本地剪辑桥接（方案 1 + 2 + 3 · v0.15.6） ================= */
 const vkProcessedMsgKeys = new Set();
 
 function getVideoKitConfig() {
@@ -7250,13 +7250,46 @@ function getVideoKitConfig() {
       bridgeEnabled: false,
       triggerTag: '[VK渲染]',
       outputDir: '',
+      syncDir: '',
       autoReply: true,
       replyTemplate: '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。',
       watchEnabled: false,
-      watchRoot: ''
+      watchRoot: '',
+      recipes: []
     };
   }
+  if (!Array.isArray(state.videoKit.recipes)) state.videoKit.recipes = [];
   return state.videoKit;
+}
+
+function extractBalancedJsonFromText(rawText) {
+  const start = rawText.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = start; i < rawText.length; i += 1) {
+    const ch = rawText[i];
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return rawText.slice(start, i + 1);
+        }
+      }
+    }
+  }
+  return rawText.slice(start);
 }
 
 async function refreshVideoKitStatusUI() {
@@ -7284,21 +7317,28 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   const tag = (cfg.triggerTag || '[VK渲染]').trim();
   if (!tag || !incomingMsg.includes(tag)) return;
 
-  const dedupeKey = `vk:${account.id}:${incomingMsg.slice(0, 180)}`;
+  const dedupeKey = `vk:${account.id}:${incomingMsg.slice(0, 220)}`;
   if (vkProcessedMsgKeys.has(dedupeKey)) return;
   vkProcessedMsgKeys.add(dedupeKey);
 
   const afterTag = incomingMsg.slice(incomingMsg.indexOf(tag) + tag.length).trim();
-  const firstLine = afterTag.split(/\r?\n/)[0].trim();
   let videoPath = '';
   let preset = '';
   let srtPath = '';
   let srtText = '';
   let overrides = {};
 
-  if (firstLine.startsWith('{')) {
+  if (afterTag.startsWith('{') || afterTag.startsWith('```')) {
+    const cleaned = afterTag.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+    const jsonBlock = extractBalancedJsonFromText(cleaned);
+    if (!jsonBlock) {
+      showToast(`⚠️ [${account.name}] [VK渲染] 未找到完整 JSON 块`, 4000);
+      return;
+    }
     try {
-      const obj = JSON.parse(firstLine);
+      // 去除换行导致的字符串意外折断
+      const normalizedJson = jsonBlock.replace(/\r?\n/g, ' ');
+      const obj = JSON.parse(normalizedJson);
       videoPath = obj.video || obj.videoPath || '';
       preset = obj.preset || obj.subtitlePreset || '';
       srtPath = obj.srt || obj.srtPath || '';
@@ -7310,6 +7350,7 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       return;
     }
   } else {
+    const firstLine = afterTag.split(/\r?\n/)[0].trim();
     const parts = firstLine.split('|').map((s) => s.trim());
     videoPath = parts[0] || '';
     preset = parts[1] || '';
@@ -7330,6 +7371,10 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       srtText,
       preset,
       outputDir: cfg.outputDir || '',
+      syncDir: cfg.syncDir || cfg.watchRoot || '',
+      watchRoot: cfg.watchRoot || '',
+      sourceDir: cfg.sourceDir || '',
+      recipes: cfg.recipes || [],
       overrides
     });
     if (res && res.ok) {
@@ -7343,10 +7388,10 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
         await sendDirectReplyToAccount(account, replyMsg, null, null, true);
       }
     } else {
-      showToast(`❌ [${account.name}] VideoKit 渲染失败：${res?.message || '未知错误'}`, 4500);
+      showToast(`❌ [${account.name}] VideoKit 渲染失败：${res?.message || '未知错误'}`, 5000);
     }
   } catch (err) {
-    showToast(`❌ [${account.name}] VideoKit 调用异常：${err.message || err}`, 4500);
+    showToast(`❌ [${account.name}] VideoKit 调用异常：${err.message || err}`, 5000);
   }
 }
 
@@ -7361,25 +7406,110 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   const bridgeToggle = document.getElementById('vkBridgeEnabledToggle');
   const tagInput = document.getElementById('vkTriggerTagInput');
   const outputDirInput = document.getElementById('vkOutputDirInput');
+  const syncDirInput = document.getElementById('vkSyncDirInput');
   const autoReplyToggle = document.getElementById('vkAutoReplyToggle');
   const replyTplInput = document.getElementById('vkReplyTemplateInput');
   const watchToggle = document.getElementById('vkWatchEnabledToggle');
   const watchRootInput = document.getElementById('vkWatchRootInput');
   const presetBox = document.getElementById('vkPresetPreviewBox');
+  const recipeNameInput = document.getElementById('vkRecipeNameInput');
+  const recipeBaseInput = document.getElementById('vkRecipeBaseInput');
+  const recipeStyleInput = document.getElementById('vkRecipeStyleInput');
+  const recipeListBox = document.getElementById('vkRecipeListBox');
+  const logBox = document.getElementById('vkLogBox');
 
-  openBtn.addEventListener('click', () => {
+  let editingRecipes = [];
+
+  function renderVkLogs(entries = []) {
+    if (!logBox) return;
+    if (!entries || entries.length === 0) {
+      logBox.textContent = '暂无日志，点击保存或「立即扫描一次」后将实时显示扫描与压制状态...';
+      return;
+    }
+    logBox.textContent = entries.map((e) => `[${e.time}] ${e.message}`).join('\n');
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  function appendVkLogLine(entry) {
+    if (!logBox || !entry) return;
+    if (logBox.textContent.startsWith('暂无日志')) logBox.textContent = '';
+    const line = `[${entry.time}] ${entry.message}`;
+    logBox.textContent = logBox.textContent ? `${logBox.textContent}\n${line}` : line;
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  if (window.deskAPI?.onVkLog) {
+    window.deskAPI.onVkLog((entry) => appendVkLogLine(entry));
+  }
+
+  function renderRecipeList() {
+    if (!recipeListBox) return;
+    if (!editingRecipes.length) {
+      recipeListBox.innerHTML = '<div style="opacity:0.65;">尚未添加自定义配方。如果你在 VideoKit 调过字号/颜色或自建了中文预设，可在此保存，以后方案 2/3 均可 100% 精准复刻。</div>';
+      return;
+    }
+    recipeListBox.innerHTML = '';
+    editingRecipes.forEach((r, idx) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 10px; border-radius:8px; background:rgba(148,163,184,0.12);';
+      const info = document.createElement('div');
+      info.style.cssText = 'flex:1; word-break:break-all;';
+      const styleStr = typeof r.styleJson === 'string' && r.styleJson.trim()
+        ? r.styleJson.trim()
+        : (r.style ? JSON.stringify(r.style) : '{}');
+      info.innerHTML = `<b>${escapeHtml(r.name)}</b>${r.basePreset ? ` <span style="opacity:0.75;">(底层: ${escapeHtml(r.basePreset)})</span>` : ''} <code style="opacity:0.85;">${escapeHtml(styleStr)}</code>`;
+      const btnWrap = document.createElement('div');
+      btnWrap.style.cssText = 'display:flex; gap:6px; flex-shrink:0;';
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn-ghost';
+      editBtn.style.cssText = 'padding:2px 8px; font-size:11.5px;';
+      editBtn.textContent = '编辑';
+      editBtn.addEventListener('click', () => {
+        recipeNameInput.value = r.name || '';
+        recipeBaseInput.value = r.basePreset || '';
+        recipeStyleInput.value = styleStr;
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-ghost';
+      delBtn.style.cssText = 'padding:2px 8px; font-size:11.5px; color:#f87171;';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', () => {
+        editingRecipes.splice(idx, 1);
+        renderRecipeList();
+      });
+
+      btnWrap.appendChild(editBtn);
+      btnWrap.appendChild(delBtn);
+      row.appendChild(info);
+      row.appendChild(btnWrap);
+      recipeListBox.appendChild(row);
+    });
+  }
+
+  openBtn.addEventListener('click', async () => {
     const cfg = getVideoKitConfig();
     sourceDirInput.value = cfg.sourceDir || '';
     portInput.value = cfg.port || 5080;
     bridgeToggle.checked = Boolean(cfg.bridgeEnabled);
     tagInput.value = cfg.triggerTag || '[VK渲染]';
     outputDirInput.value = cfg.outputDir || '';
+    if (syncDirInput) syncDirInput.value = cfg.syncDir || '';
     autoReplyToggle.checked = cfg.autoReply !== false;
     replyTplInput.value = cfg.replyTemplate || '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。';
     watchToggle.checked = Boolean(cfg.watchEnabled);
     watchRootInput.value = cfg.watchRoot || '';
+    editingRecipes = Array.isArray(cfg.recipes) ? cfg.recipes.map((x) => ({ ...x })) : [];
+    renderRecipeList();
     modal.classList.remove('hidden');
     refreshVideoKitStatusUI();
+    try {
+      const logRes = await window.deskAPI.vkGetLogs();
+      if (logRes?.ok) renderVkLogs(logRes.logs || []);
+    } catch (_) {}
   });
 
   closeBtn?.addEventListener('click', () => modal.classList.add('hidden'));
@@ -7392,9 +7522,39 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     const res = await window.deskAPI.selectFolder();
     if (res && res.ok && res.dirPath) outputDirInput.value = res.dirPath;
   });
+  document.getElementById('vkSelectSyncDirBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.selectFolder();
+    if (res && res.ok && res.dirPath && syncDirInput) syncDirInput.value = res.dirPath;
+  });
   document.getElementById('vkSelectWatchRootBtn')?.addEventListener('click', async () => {
     const res = await window.deskAPI.selectFolder();
     if (res && res.ok && res.dirPath) watchRootInput.value = res.dirPath;
+  });
+
+  document.getElementById('vkAddRecipeBtn')?.addEventListener('click', () => {
+    const name = recipeNameInput.value.trim();
+    const basePreset = recipeBaseInput.value.trim();
+    const styleRaw = recipeStyleInput.value.trim() || '{}';
+    if (!name) {
+      showToast('⚠️ 请先输入配方名称（如 思念-01）');
+      return;
+    }
+    let parsedStyle = {};
+    try {
+      parsedStyle = JSON.parse(styleRaw);
+    } catch (err) {
+      showToast(`⚠️ 样式 JSON 格式有误：${err.message}`, 4000);
+      return;
+    }
+    const existingIdx = editingRecipes.findIndex((r) => r.name.toLowerCase() === name.toLowerCase());
+    const item = { name, basePreset, style: parsedStyle, styleJson: JSON.stringify(parsedStyle) };
+    if (existingIdx >= 0) editingRecipes[existingIdx] = item;
+    else editingRecipes.push(item);
+    recipeNameInput.value = '';
+    recipeBaseInput.value = '';
+    recipeStyleInput.value = '';
+    renderRecipeList();
+    showToast(`✅ 已暂存配方「${name}」（别忘了点底部保存）`);
   });
 
   document.getElementById('vkStartServerBtn')?.addEventListener('click', async () => {
@@ -7423,14 +7583,60 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
 
   document.getElementById('vkFetchPresetsBtn')?.addEventListener('click', async () => {
     const port = Number(portInput.value) || 5080;
-    const res = await window.deskAPI.vkFetchPresets({ port });
+    const res = await window.deskAPI.vkFetchPresets({ port, sourceDir: sourceDirInput.value.trim() });
     if (res && res.ok && res.presets) {
-      const subNames = Object.keys(res.presets.subtitle_presets || {});
-      presetBox.textContent = `已实时拉取 ${subNames.length} 个字幕预设：${subNames.slice(0, 20).join('、')}${subNames.length > 20 ? ' ...' : ''}`;
-      showToast(`✅ 已拉取 ${subNames.length} 个 VideoKit 实时预设`);
+      const subEntries = Object.entries(res.presets.subtitle_presets || {});
+      const preview = subEntries.slice(0, 18).map(([id, meta]) => meta?.name ? `${id}(${meta.name})` : id).join('、');
+      const customTip = Array.isArray(res.customNames) && res.customNames.length > 0
+        ? `\n已识别 VideoKit 自定义持久化预设 (${res.customNames.length})：${res.customNames.join('、')}`
+        : '\n提示：VideoKit 网页端自建预设若仅保存在浏览器缓存中，请登记到下方「4️⃣ 常用字幕配方库」即可 100% 精准复刻。';
+      presetBox.textContent = `内置字幕预设 ${subEntries.length} 个：${preview}${subEntries.length > 18 ? ' ...' : ''}${customTip}`;
+      showToast(`✅ 已拉取 ${subEntries.length} 个 VideoKit 实时预设`);
     } else {
       presetBox.textContent = `❌ ${res?.message || '拉取失败，请先启动本地服务'}`;
     }
+  });
+
+  document.getElementById('vkBroadcastRuleBtn')?.addEventListener('click', async () => {
+    if (!state.accounts || state.accounts.length === 0) {
+      showToast('当前没有组员账号');
+      return;
+    }
+    const tag = (tagInput.value || '[VK渲染]').trim() || '[VK渲染]';
+    const recipeNames = editingRecipes.map((r) => r.name);
+    const presetHint = recipeNames.length > 0 ? recipeNames.join(' / ') : 'se-01';
+    const ruleMsg = [
+      '【VideoKit 自动字幕压制协作规范】',
+      '1. 请先将生成的视频 (.mp4) 和同名标准字幕 (.srt) 上传到团队 Google Drive 同步目录（不要只发 /home/hatch 云端路径）。',
+      '2. 若使用自动监控文件夹：直接把成对的 .mp4 和 .srt 上传到对应预设名称的子文件夹即可，系统每 6 秒自动压制出片，无需再发指令。',
+      `3. 若需要指令触发压制并等待回执，请严格按以下格式单独输出一行（文件名与 Google Drive 里一致）：`,
+      `${tag} {"video":"0212.mp4","srt":"0212.srt","preset":"${recipeNames[0] || 'se-01'}"}`,
+      `可用配方/预设参考：${presetHint}。输出后请等待系统回复“已完成字幕压制”再继续下一步。`
+    ].join('\n');
+
+    showToast(`📢 正在向全部 ${state.accounts.length} 名组员下发 VideoKit 协作规范...`);
+    await dispatchToTargets([...state.accounts], ruleMsg, null);
+  });
+
+  document.getElementById('vkScanNowBtn')?.addEventListener('click', async () => {
+    const watchRoot = watchRootInput.value.trim();
+    if (!watchRoot) {
+      showToast('⚠️ 请先选择监控根目录');
+      return;
+    }
+    showToast('🔍 正在立即扫描监控文件夹...');
+    await window.deskAPI.vkScanWatchNow({
+      watchRoot,
+      outputDir: outputDirInput.value.trim(),
+      port: Number(portInput.value) || 5080,
+      sourceDir: sourceDirInput.value.trim(),
+      recipes: editingRecipes
+    });
+  });
+
+  document.getElementById('vkClearLogsBtn')?.addEventListener('click', async () => {
+    await window.deskAPI.vkClearLogs();
+    renderVkLogs([]);
   });
 
   document.getElementById('vkSaveBtn')?.addEventListener('click', async () => {
@@ -7440,20 +7646,23 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       bridgeEnabled: bridgeToggle.checked,
       triggerTag: tagInput.value.trim() || '[VK渲染]',
       outputDir: outputDirInput.value.trim(),
+      syncDir: syncDirInput ? syncDirInput.value.trim() : '',
       autoReply: autoReplyToggle.checked,
       replyTemplate: replyTplInput.value.trim(),
       watchEnabled: watchToggle.checked,
-      watchRoot: watchRootInput.value.trim()
+      watchRoot: watchRootInput.value.trim(),
+      recipes: editingRecipes.map((x) => ({ ...x }))
     };
     await persist();
     await window.deskAPI.vkSyncWatchFolders({
       enabled: state.videoKit.watchEnabled,
       watchRoot: state.videoKit.watchRoot,
       outputDir: state.videoKit.outputDir,
-      port: state.videoKit.port
+      port: state.videoKit.port,
+      sourceDir: state.videoKit.sourceDir,
+      recipes: state.videoKit.recipes
     });
     showToast('💾 VideoKit 配置已保存并生效');
-    modal.classList.add('hidden');
   });
 
   // 启动后延迟 3 秒自动恢复文件夹监控（方案 3）
@@ -7464,7 +7673,9 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
         enabled: true,
         watchRoot: cfg.watchRoot,
         outputDir: cfg.outputDir || '',
-        port: cfg.port || 5080
+        port: cfg.port || 5080,
+        sourceDir: cfg.sourceDir || '',
+        recipes: cfg.recipes || []
       });
     }
   }, 3000);

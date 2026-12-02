@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Muse 多账号指挥台 v0.15.5</title>
+  <title>Muse 多账号指挥台 v0.15.6</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -21,7 +21,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-text">
           <div class="brand-title">Muse 指挥台</div>
-          <div class="brand-sub">v0.15.5 · 置顶与最新排序</div>
+          <div class="brand-sub">v0.15.6 · 置顶与最新排序</div>
         </div>
       </div>
 
@@ -1110,20 +1110,20 @@
 
     <!-- VideoKit 本地剪辑桥接弹窗（方案 1 + 2 + 3） -->
     <div id="videokitModal" class="modal hidden">
-      <div class="modal-card" style="max-width: 720px; width: 92vw; max-height: 88vh; overflow-y: auto;">
+      <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（方案 1 + 2 + 3）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.15.6 · 本地接口直连）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
           <div style="padding:10px 12px; border-radius:10px; background:rgba(99,102,241,0.08); border:1px solid rgba(99,102,241,0.22); font-size:12.5px; line-height:1.6;">
-            <strong>架构说明：</strong>所有字幕预设与字体库保留在本地 VideoKit（<code>localhost:5080</code>），指挥台无需重复导入。支持 <b>方案1（Chrome+Muse插件直连界面）</b>、<b>方案2（组员 Muse 输出 [VK渲染] 参数化调用）</b>、<b>方案3（监控文件夹自动压制）</b> 并行运行。
+            <strong>架构说明：</strong>已直连 VideoKit 本地内核接口（<code>isolatedWysiwygExport</code>），无需公网链接。支持 <b>方案 1（浏览器操作）</b>、<b>方案 2（组员发 [VK渲染]）</b>、<b>方案 3（监控文件夹全自动出片）</b> 与 <b>自定义字幕配方库</b>。
           </div>
 
           <!-- 方案 1：本地服务一键托管 -->
           <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <strong>1️⃣ 本地网页服务器（方案 1 · 兼容原生 Chrome + Muse 插件）</strong>
+              <strong>1️⃣ 本地网页服务器（方案 1 · 兼容 Chrome 与原生接口）</strong>
               <span id="vkServerStatusBadge" style="font-size:12px; padding:2px 8px; border-radius:999px; background:rgba(148,163,184,0.2);">检测中...</span>
             </div>
             <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center;">
@@ -1138,43 +1138,78 @@
               <button id="vkOpenViewerBtn" type="button" class="btn-ghost">🪟 内置窗口预览</button>
               <button id="vkFetchPresetsBtn" type="button" class="btn-ghost">🔄 拉取实时预设</button>
             </div>
-            <div id="vkPresetPreviewBox" style="margin-top:8px; font-size:12px; opacity:0.85; max-height:70px; overflow-y:auto;"></div>
+            <div id="vkPresetPreviewBox" style="margin-top:8px; font-size:12px; opacity:0.85; max-height:76px; overflow-y:auto; line-height:1.5;"></div>
           </div>
 
           <!-- 方案 2：Muse 指令参数桥接 -->
           <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <strong>2️⃣ Muse 指令参数桥接（方案 2 · 支持颜色/字号/位置微调）</strong>
-              <label style="font-size:12.5px;"><input id="vkBridgeEnabledToggle" type="checkbox" /> 启用指令自动渲染</label>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
+              <strong>2️⃣ Muse 指令参数桥接（方案 2 · 兼容多行 JSON 与纯文件名）</strong>
+              <div style="display:flex; align-items:center; gap:10px;">
+                <button id="vkBroadcastRuleBtn" type="button" class="btn-secondary" style="padding:4px 10px; font-size:12px;">📢 一键通知全员 Muse</button>
+                <label style="font-size:12.5px;"><input id="vkBridgeEnabledToggle" type="checkbox" /> 启用指令自动渲染</label>
+              </div>
             </div>
             <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center;">
-              <span style="font-size:12px;">触发标签：</span>
-              <input id="vkTriggerTagInput" type="text" value="[VK渲染]" style="width:110px;" />
-              <input id="vkOutputDirInput" type="text" placeholder="成品输出 / Google Drive 同步目录" style="flex:1;" />
+              <span style="font-size:12px; white-space:nowrap;">触发标签：</span>
+              <input id="vkTriggerTagInput" type="text" value="[VK渲染]" style="width:105px;" />
+              <input id="vkOutputDirInput" type="text" placeholder="成品输出目录（推荐 Google Drive 同步文件夹）" style="flex:1;" />
               <button id="vkSelectOutputDirBtn" type="button" class="btn-secondary">选择目录</button>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:8px; align-items:center;">
+              <span style="font-size:12px; white-space:nowrap;">素材同步目录：</span>
+              <input id="vkSyncDirInput" type="text" placeholder="可选：Google Drive 待压制目录（留空自动沿用下方方案 3 目录，Muse 发文件名即可匹配）" style="flex:1;" />
+              <button id="vkSelectSyncDirBtn" type="button" class="btn-secondary">选择目录</button>
             </div>
             <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
               <label style="font-size:12px;"><input id="vkAutoReplyToggle" type="checkbox" checked /> 压制完成后自动回复组员 Muse</label>
             </div>
             <input id="vkReplyTemplateInput" type="text" style="width:100%;" placeholder="自动回复模板" value="✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。" />
-            <div style="margin-top:6px; font-size:11.5px; opacity:0.75;">
-              支持格式：<code>[VK渲染] {"video":"/路径/01.mp4","preset":"金色羽毛","fontSize":68,"color":"#FFE600","srt":"/路径/01.srt"}</code> 或 <code>[VK渲染] /路径/01.mp4 | 金色羽毛 | /路径/01.srt</code>
+            <div style="margin-top:6px; font-size:11.5px; opacity:0.75; line-height:1.5;">
+              支持格式：<code>[VK渲染] {"video":"0212.mp4","srt":"0212.srt","preset":"思念-01"}</code>（可带 <code>"fontSize":68,"color":"#FFE600"</code>，自动兼容换行）。
             </div>
           </div>
 
           <!-- 方案 3：监控文件夹自动压制 -->
           <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
               <strong>3️⃣ 监控文件夹自动压制（方案 3 · 丢入视频+同名SRT自动出片）</strong>
-              <label style="font-size:12.5px;"><input id="vkWatchEnabledToggle" type="checkbox" /> 启用后台文件夹监控</label>
+              <div style="display:flex; align-items:center; gap:10px;">
+                <button id="vkScanNowBtn" type="button" class="btn-secondary" style="padding:4px 10px; font-size:12px;">🔍 立即扫描一次</button>
+                <label style="font-size:12.5px;"><input id="vkWatchEnabledToggle" type="checkbox" /> 启用后台文件夹监控</label>
+              </div>
             </div>
             <div style="display:flex; gap:8px; align-items:center;">
-              <input id="vkWatchRootInput" type="text" placeholder="监控根目录（其下每个子文件夹名即 VideoKit 预设名）" style="flex:1;" />
+              <input id="vkWatchRootInput" type="text" placeholder="监控根目录（其下每个子文件夹名即 配方名 或 VideoKit 预设名）" style="flex:1;" />
               <button id="vkSelectWatchRootBtn" type="button" class="btn-secondary">选择目录</button>
             </div>
-            <div style="margin-top:6px; font-size:11.5px; opacity:0.75;">
-              用法：在监控根目录下建子文件夹（如 <code>金色羽毛</code>），只要往里丢入 <code>01.mp4</code> + <code>01.srt</code>，后台每 6 秒自动压制并移至成品目录，源文件归档到 <code>_已处理</code>。
+            <div style="margin-top:6px; font-size:11.5px; opacity:0.75; line-height:1.5;">
+              用法：在监控根目录下建子文件夹（如 <code>se-01</code> 或下方配方库里的 <code>思念-01</code>），丢入 <code>0212.mp4</code> + <code>0212.srt</code>，后台每 6 秒自动压制并归档源文件到 <code>_已处理</code>。
             </div>
+          </div>
+
+          <!-- 常用字幕配方库 -->
+          <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong>4️⃣ 常用字幕配方库（100% 精准复刻自定义字号/颜色/自建预设）</strong>
+              <span style="font-size:11.5px; opacity:0.75;">方案 2 与方案 3 通用</span>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap; align-items:center;">
+              <input id="vkRecipeNameInput" type="text" placeholder="配方名称（如 思念-01）" style="width:150px;" />
+              <input id="vkRecipeBaseInput" type="text" placeholder="底层预设编号（如 se-01，可空）" style="width:185px;" />
+              <input id="vkRecipeStyleInput" type="text" placeholder='样式 JSON（如 {"fontSize":68,"color":"#FF0000","strokeColor":"#000080"}）' style="flex:1; min-width:220px;" />
+              <button id="vkAddRecipeBtn" type="button" class="btn-secondary">+ 添加/更新配方</button>
+            </div>
+            <div id="vkRecipeListBox" style="display:flex; flex-direction:column; gap:6px; font-size:12px;"></div>
+          </div>
+
+          <!-- 实时运行日志 -->
+          <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+              <strong>5️⃣ 实时运行与报错日志</strong>
+              <button id="vkClearLogsBtn" type="button" class="btn-ghost" style="padding:2px 8px; font-size:11.5px;">清空日志</button>
+            </div>
+            <div id="vkLogBox" style="background:rgba(15,23,42,0.75); color:#e2e8f0; border-radius:8px; padding:8px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; line-height:1.55; max-height:140px; overflow-y:auto; white-space:pre-wrap; word-break:break-all;">暂无日志，点击保存或「立即扫描一次」后将实时显示扫描与压制状态...</div>
           </div>
 
           <div style="display:flex; justify-content:flex-end; gap:10px;">
