@@ -1291,11 +1291,13 @@ function evictLruIfNeeded(incomingId) {
   const maxAllowed = getMaxActiveSessions();
   if (webviewMap.has(incomingId) || webviewMap.size < maxAllowed) return;
 
+  const nowTs = Date.now();
   const candidates = Array.from(webviewMap.values())
     .filter((entry) => {
       if (entry.id === incomingId) return false;
       if (activeAccount && entry.id === activeAccount.id) return false;
       if (currentView === 'leader' && entry.id === state.leader.id) return false;
+      if (entry.sendingUntil && nowTs < entry.sendingUntil) return false;
       return true;
     })
     .sort((a, b) => a.lastUsed - b.lastUsed);
@@ -1325,6 +1327,7 @@ function wakeSession(id, url = 'https://muse.ai', isLeader = false) {
   wv.setAttribute('src', url);
   wv.setAttribute('partition', partition);
   wv.setAttribute('allowpopups', 'true');
+  wv.setAttribute('webpreferences', 'backgroundThrottling=no');
 
   const entry = { el: wv, ready: false, id, isLeader, lastUsed: Date.now() };
   webviewMap.set(id, entry);
@@ -2109,6 +2112,23 @@ async function sendReplyInMusePage(replyText) {
 
     const beforeCount = countInChatOutsideInput();
 
+    const countSendingBadges = () => {
+      const full = norm(document.body ? document.body.innerText : '');
+      const m = full.match(/仍在发送中|正在发送中|Sending\.\.\.|发送失败|Failed to send/gi);
+      return m ? m.length : 0;
+    };
+
+    const isLatestSnippetStuckSending = () => {
+      const full = norm(document.body ? document.body.innerText : '');
+      if (!snippet) return false;
+      const lastIdx = full.lastIndexOf(snippet);
+      if (lastIdx === -1) return false;
+      const windowText = full.slice(Math.max(0, lastIdx - 30), Math.min(full.length, lastIdx + snippet.length + 140));
+      return /仍在发送中|正在发送中|Sending\.\.\.|发送失败|Failed to send/i.test(windowText);
+    };
+
+    const beforeSendingCount = countSendingBadges();
+
     const fillInput = () => {
       inputEl.scrollIntoView({ block: 'center' });
       inputEl.focus();
@@ -2202,6 +2222,19 @@ async function sendReplyInMusePage(replyText) {
     }
     if (afterCount <= beforeCount) {
       return { ok: false, reason: '未在聊天记录中检测到已发送消息（请点重发或放大查看）' };
+    }
+
+    // 校验 3：等待「仍在发送中」消失（最长 8 秒），绝不把断线假气泡误判为已送达
+    let stuck = isLatestSnippetStuckSending() || countSendingBadges() > beforeSendingCount;
+    if (stuck) {
+      for (let waitStep = 0; waitStep < 16; waitStep += 1) {
+        await new Promise((r) => setTimeout(r, 500));
+        stuck = isLatestSnippetStuckSending() || countSendingBadges() > beforeSendingCount;
+        if (!stuck) break;
+      }
+    }
+    if (stuck) {
+      return { ok: false, stuckSending: true, reason: '卡在「仍在发送中」（后台连接休眠或网络抖动）' };
     }
 
     return { ok: true };
@@ -2428,23 +2461,63 @@ async function sendDirectReplyToAccount(account, text, inputEl = null, btnEl = n
   try {
     const entry = wakeSession(account.id, account.url, false);
     entry.lastUsed = Date.now();
-    if (!entry.ready) {
-      if (!silentToast) showToast(`⚡ 按需唤醒 ${account.name} 中，请稍候...`);
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 5000);
-        entry.el.addEventListener(
+    entry.sendingUntil = Date.now() + 30000;
+
+    const waitWebviewReady = (wvEl, maxWaitMs = 8000, settleMs = 2200) =>
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, maxWaitMs);
+        wvEl.addEventListener(
           'did-finish-load',
           () => {
             clearTimeout(timer);
-            setTimeout(resolve, 1200);
+            setTimeout(resolve, settleMs);
           },
           { once: true }
         );
       });
+
+    if (!entry.ready) {
+      if (!silentToast) showToast(`⚡ 按需唤醒 ${account.name} 中，请稍候...`);
+      await waitWebviewReady(entry.el, 8000, 2200);
     }
 
     const code = `(${sendReplyInMusePage.toString()})(${JSON.stringify(trimmed)})`;
-    const res = await entry.el.executeJavaScript(code, true);
+    let res = await entry.el.executeJavaScript(code, true);
+
+    // 若检测到卡在「仍在发送中」，自动刷新页面重连 WebSocket，检查是否已送达；未送达则自动补发 1 次
+    if (res && res.stuckSending) {
+      if (!silentToast) showToast(`🔄 ${account.name} 卡在「仍在发送中」，正在自动刷新重连并补发...`, 3500);
+      entry.ready = false;
+      entry.sendingUntil = Date.now() + 35000;
+      try {
+        entry.el.reload();
+      } catch (_) {}
+      await waitWebviewReady(entry.el, 9000, 2600);
+
+      // 刷新后先检查刚发的消息是否其实已经落库（避免重复发 2 条）
+      const checkAfterReload = await entry.el.executeJavaScript(
+        `(() => {
+          const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+          const full = norm(document.body ? document.body.innerText : '');
+          const snip = norm(${JSON.stringify(trimmed)}).slice(0, 24);
+          if (!snip) return { alreadyDelivered: false };
+          const idx = full.lastIndexOf(snip);
+          if (idx === -1) return { alreadyDelivered: false };
+          const tail = full.slice(Math.max(0, idx - 20), Math.min(full.length, idx + snip.length + 140));
+          const stillStuck = /仍在发送中|正在发送中|Sending\.\.\.|发送失败|Failed to send/i.test(tail);
+          return { alreadyDelivered: !stillStuck && idx > Math.max(0, full.length - 1200) };
+        })()`,
+        true
+      ).catch(() => ({ alreadyDelivered: false }));
+
+      if (checkAfterReload && checkAfterReload.alreadyDelivered) {
+        res = { ok: true };
+      } else {
+        res = await entry.el.executeJavaScript(code, true);
+      }
+    }
+
+    entry.sendingUntil = Date.now() + 20000;
 
     if (res && res.needLogin) {
       account.status = 'need-login';
@@ -2614,7 +2687,11 @@ async function dispatchToTargets(targets, text, logEl = null) {
   let failCount = 0;
   const failedList = [];
 
-  for (const acc of targets) {
+  for (let i = 0; i < targets.length; i += 1) {
+    const acc = targets[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
     const res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
     if (res.ok) {
       okCount += 1;
