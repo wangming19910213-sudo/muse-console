@@ -23,7 +23,8 @@
       "preload.js",
       "viewer-preload.js",
       "renderer/**/*",
-      "package.json"
+      "package.json",
+      "build/icon.png"
     ],
     "win": {
       "target": [
@@ -39,7 +40,8 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "icon": "build/icon.ico"
     },
     "nsis": {
       "oneClick": false,
@@ -65,7 +67,9 @@
           ]
         }
       ],
-      "category": "public.app-category.productivity"
-    }
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns"
+    },
+    "icon": "build/icon.png"
   }
 }

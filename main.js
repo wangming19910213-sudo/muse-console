@@ -41,6 +41,7 @@ const CLEAN_CHROME_UA =
     ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
     : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 app.userAgentFallback = CLEAN_CHROME_UA;
+const APP_ICON_PATH = path.join(__dirname, 'build', 'icon.png');
 const DATA_FILE = path.join(app.getPath('userData'), 'workspace-state.json');
 function getChromeUserDataDir() {
   if (process.platform === 'win32') {
@@ -619,6 +620,7 @@ function openInSharedViewerWindow(url, partition = 'persist:muse_viewer_shared',
       minHeight: 680,
       backgroundColor: '#0d1117',
       title: 'Velo X 云端与表格大屏工作窗',
+      icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
       webPreferences: {
         preload: path.join(__dirname, 'viewer-preload.js'),
         contextIsolation: true,
@@ -817,6 +819,7 @@ function createWindow() {
     minWidth: 760,
     minHeight: 700,
     backgroundColor: '#0b1120',
+    icon: fs.existsSync(APP_ICON_PATH) ? APP_ICON_PATH : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -2227,6 +2230,9 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(() => {
+  if (process.platform === 'darwin' && app.dock && fs.existsSync(APP_ICON_PATH)) {
+    try { app.dock.setIcon(APP_ICON_PATH); } catch (_) {}
+  }
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
