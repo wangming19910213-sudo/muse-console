@@ -1218,6 +1218,9 @@ function patchEntityRowDOM(itemObj, isLeader = false) {
     row.classList.toggle('has-unread', Boolean(itemObj.hasUnread));
     const wb = row.querySelector('.waiting-leader-badge');
     if (wb) wb.classList.toggle('hidden', !waitingLeaderMemberIds.has(itemObj.id));
+    if (typeof renderGroups === 'function') {
+      renderGroups();
+    }
   }
 
   const statusPill = row.querySelector('.status-pill');
@@ -3597,7 +3600,29 @@ function buildMemberRowElement(acc) {
       .forEach((el) => el.classList.remove('drag-over', 'drop-member-target'));
   });
 
+  let vkHoverReadTimer = null;
+  row.addEventListener('mouseenter', () => {
+    if (!acc.hasUnread) return;
+    if (vkHoverReadTimer) clearTimeout(vkHoverReadTimer);
+    vkHoverReadTimer = setTimeout(() => {
+      vkHoverReadTimer = null;
+      if (acc.hasUnread) {
+        clearUnreadBorder(acc);
+      }
+    }, 1000);
+  });
+  row.addEventListener('mouseleave', () => {
+    if (vkHoverReadTimer) {
+      clearTimeout(vkHoverReadTimer);
+      vkHoverReadTimer = null;
+    }
+  });
+
   row.addEventListener('click', () => {
+    if (vkHoverReadTimer) {
+      clearTimeout(vkHoverReadTimer);
+      vkHoverReadTimer = null;
+    }
     if (acc.hasUnread) clearUnreadBorder(acc);
   });
 
@@ -6288,6 +6313,7 @@ markAllReadBtn.addEventListener('click', async () => {
     renderCommanderFeed();
   } else {
     (state.accounts || []).forEach((acc) => patchEntityRowDOM(acc, false));
+    if (typeof renderGroups === 'function') renderGroups();
   }
   showToast(clearedCount > 0 ? `✓ 已将 ${clearedCount} 个组员标为已读并消除红框` : '当前没有未读红框提示');
 });
@@ -7334,10 +7360,16 @@ function getVideoKitConfig() {
       watchRoot: '',
       alignLanguage: 'auto',
       voiceBgVolume: 0,
+      chromeExtDir: '',
+      chromeSnapSplit: true,
+      autoLaunchChrome: false,
       recipes: []
     };
   }
   if (!Array.isArray(state.videoKit.recipes)) state.videoKit.recipes = [];
+  if (typeof state.videoKit.chromeExtDir !== 'string') state.videoKit.chromeExtDir = '';
+  if (typeof state.videoKit.chromeSnapSplit !== 'boolean') state.videoKit.chromeSnapSplit = true;
+  if (typeof state.videoKit.autoLaunchChrome !== 'boolean') state.videoKit.autoLaunchChrome = false;
   if (!state.videoKit.alignLanguage) state.videoKit.alignLanguage = 'auto';
   if (!Number.isFinite(Number(state.videoKit.voiceBgVolume))) state.videoKit.voiceBgVolume = 0;
   return state.videoKit;
@@ -7389,6 +7421,19 @@ async function refreshVideoKitStatusUI() {
     }
   } catch (_) {
     badge.textContent = '⚪ 未连接';
+  }
+  const chromeBadge = document.getElementById('vkChromeStatusBadge');
+  if (chromeBadge && window.deskAPI?.vkChromeStatus) {
+    try {
+      const cres = await window.deskAPI.vkChromeStatus({});
+      if (cres && cres.running) {
+        chromeBadge.textContent = '🟢 专属剪辑窗运行中';
+        chromeBadge.style.background = 'rgba(16,185,129,0.22)';
+      } else {
+        chromeBadge.textContent = cres?.detectedChrome ? '⚪ 未启动（已检测到 Chrome）' : '⚠️ 未检测到 Chrome';
+        chromeBadge.style.background = 'rgba(148,163,184,0.22)';
+      }
+    } catch (_) {}
   }
 }
 
@@ -7524,6 +7569,9 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   const watchRootInput = document.getElementById('vkWatchRootInput');
   const alignLangSelect = document.getElementById('vkAlignLangSelect');
   const voiceBgVolumeSelect = document.getElementById('vkVoiceBgVolumeSelect');
+  const chromeExtDirInput = document.getElementById('vkChromeExtDirInput');
+  const chromeSnapSplitToggle = document.getElementById('vkChromeSnapSplitToggle');
+  const autoLaunchChromeToggle = document.getElementById('vkAutoLaunchChromeToggle');
   const presetBox = document.getElementById('vkPresetPreviewBox');
   const recipeNameInput = document.getElementById('vkRecipeNameInput');
   const recipeBaseInput = document.getElementById('vkRecipeBaseInput');
@@ -7617,6 +7665,9 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     watchRootInput.value = cfg.watchRoot || '';
     if (alignLangSelect) alignLangSelect.value = cfg.alignLanguage || 'auto';
     if (voiceBgVolumeSelect) voiceBgVolumeSelect.value = String(cfg.voiceBgVolume ?? 0);
+    if (chromeExtDirInput) chromeExtDirInput.value = cfg.chromeExtDir || '';
+    if (chromeSnapSplitToggle) chromeSnapSplitToggle.checked = cfg.chromeSnapSplit !== false;
+    if (autoLaunchChromeToggle) autoLaunchChromeToggle.checked = Boolean(cfg.autoLaunchChrome);
     editingRecipes = Array.isArray(cfg.recipes) ? cfg.recipes.map((x) => ({ ...x })) : [];
     renderRecipeList();
     modal.classList.remove('hidden');
@@ -7644,6 +7695,41 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   document.getElementById('vkSelectWatchRootBtn')?.addEventListener('click', async () => {
     const res = await window.deskAPI.selectFolder();
     if (res && res.ok && res.dirPath) watchRootInput.value = res.dirPath;
+  });
+  document.getElementById('vkSelectChromeExtDirBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.selectFolder();
+    if (res && res.ok && res.dirPath && chromeExtDirInput) chromeExtDirInput.value = res.dirPath;
+  });
+
+  async function launchDedicatedVkChrome(openExtensionsPage = false, fromQuickBar = false) {
+    const cfg = getVideoKitConfig();
+    const port = fromQuickBar ? (Number(cfg.port) || 5080) : (Number(portInput.value) || 5080);
+    const sourceDir = fromQuickBar ? (cfg.sourceDir || '') : sourceDirInput.value.trim();
+    const extDir = fromQuickBar ? (cfg.chromeExtDir || '') : (chromeExtDirInput ? chromeExtDirInput.value.trim() : '');
+    const snapSplit = fromQuickBar ? (cfg.chromeSnapSplit !== false) : (chromeSnapSplitToggle ? chromeSnapSplitToggle.checked : true);
+    showToast(openExtensionsPage ? '🧩 正在打开专属剪辑 Chrome 扩展管理页...' : '🚀 正在启动专属独立剪辑 Chrome...');
+    const res = await window.deskAPI.vkLaunchChrome({
+      port,
+      sourceDir,
+      extDir,
+      snapSplit,
+      openExtensionsPage,
+      autoStartServer: !openExtensionsPage
+    });
+    showToast(res?.ok ? `✅ ${res.message}` : `❌ ${res?.message || '启动失败'}`, 4500);
+    refreshVideoKitStatusUI();
+  }
+
+  document.getElementById('vkLaunchChromeBtn')?.addEventListener('click', () => launchDedicatedVkChrome(false, false));
+  document.getElementById('vkLaunchChromeExtPageBtn')?.addEventListener('click', () => launchDedicatedVkChrome(true, false));
+  document.getElementById('quickLaunchVkChromeBtn')?.addEventListener('click', () => launchDedicatedVkChrome(false, true));
+  document.getElementById('vkStopChromeBtn')?.addEventListener('click', async () => {
+    const res = await window.deskAPI.vkStopChrome();
+    showToast(res?.message || '已关闭');
+    refreshVideoKitStatusUI();
+  });
+  document.getElementById('vkOpenChromeProfileBtn')?.addEventListener('click', async () => {
+    await window.deskAPI.vkOpenChromeProfileDir({});
   });
 
   document.getElementById('vkAddRecipeBtn')?.addEventListener('click', () => {
@@ -7772,6 +7858,9 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       watchRoot: watchRootInput.value.trim(),
       alignLanguage: alignLangSelect ? alignLangSelect.value : 'auto',
       voiceBgVolume: voiceBgVolumeSelect ? Number(voiceBgVolumeSelect.value) : 0,
+      chromeExtDir: chromeExtDirInput ? chromeExtDirInput.value.trim() : '',
+      chromeSnapSplit: chromeSnapSplitToggle ? chromeSnapSplitToggle.checked : true,
+      autoLaunchChrome: autoLaunchChromeToggle ? autoLaunchChromeToggle.checked : false,
       recipes: editingRecipes.map((x) => ({ ...x }))
     };
     await persist();
@@ -7788,7 +7877,7 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     showToast('💾 VideoKit 配置已保存并生效');
   });
 
-  // 启动后延迟 3 秒自动恢复文件夹监控（方案 3）
+  // 启动后延迟 3 秒自动恢复文件夹监控（方案 3）及可选自动打开专属剪辑 Chrome
   setTimeout(() => {
     const cfg = state?.videoKit;
     if (cfg && cfg.watchEnabled && cfg.watchRoot) {
@@ -7801,6 +7890,16 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
         alignLanguage: cfg.alignLanguage || 'auto',
         voiceBgVolume: Number.isFinite(Number(cfg.voiceBgVolume)) ? Number(cfg.voiceBgVolume) : 0,
         recipes: cfg.recipes || []
+      });
+    }
+    if (cfg && cfg.autoLaunchChrome) {
+      window.deskAPI.vkLaunchChrome({
+        port: cfg.port || 5080,
+        sourceDir: cfg.sourceDir || '',
+        extDir: cfg.chromeExtDir || '',
+        snapSplit: cfg.chromeSnapSplit !== false,
+        openExtensionsPage: false,
+        autoStartServer: true
       });
     }
   }, 3000);

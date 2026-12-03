@@ -1,7 +1,7 @@
 {
-  "name": "muse-desk-console",
-  "version": "0.15.8",
-  "description": "Muse 多账号指挥台桌面版（Windows & macOS 自动打包）",
+  "name": "velo-x",
+  "version": "0.15.10",
+  "description": "Velo X 桌面端（Windows & macOS 自动打包）",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -13,8 +13,8 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
-    "appId": "com.muse.deskconsole",
-    "productName": "Muse多账号指挥台",
+    "appId": "com.velox.desk",
+    "productName": "Velo X",
     "directories": {
       "output": "dist"
     },
@@ -48,7 +48,7 @@
       "createStartMenuShortcut": true
     },
     "mac": {
-      "artifactName": "Muse-Console-${version}-Mac-${arch}.${ext}",
+      "artifactName": "Velo-X-${version}-Mac-${arch}.${ext}",
       "target": [
         {
           "target": "dmg",

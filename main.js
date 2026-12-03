@@ -1,11 +1,39 @@
-const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, session, dialog, shell, powerSaveBlocker, Notification, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
 if (!app.isPackaged) {
-  app.setName('Muse多账号指挥台');
+  app.setName('Velo X');
 }
+
+function migrateLegacyUserDataIfNeeded() {
+  try {
+    const currentDir = app.getPath('userData');
+    const currentStateFile = path.join(currentDir, 'workspace-state.json');
+    if (fs.existsSync(currentStateFile)) return;
+    const appDataRoot = app.getPath('appData');
+    const legacyCandidates = ['Muse多账号指挥台', 'muse-desk-console', '多账号协同工作台', 'teamdesk-console']
+      .map((name) => {
+        const dir = path.join(appDataRoot, name);
+        const stateFile = path.join(dir, 'workspace-state.json');
+        if (path.resolve(dir) === path.resolve(currentDir) || !fs.existsSync(stateFile)) return null;
+        return { dir, stateFile, mtimeMs: fs.statSync(stateFile).mtimeMs };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (legacyCandidates.length === 0) return;
+    const best = legacyCandidates[0];
+    fs.mkdirSync(currentDir, { recursive: true });
+    fs.copyFileSync(best.stateFile, currentStateFile);
+    const legacyPartitions = path.join(best.dir, 'Partitions');
+    const targetPartitions = path.join(currentDir, 'Partitions');
+    if (fs.existsSync(legacyPartitions) && !fs.existsSync(targetPartitions)) {
+      fs.cpSync(legacyPartitions, targetPartitions, { recursive: true, force: false });
+    }
+  } catch (_) {}
+}
+migrateLegacyUserDataIfNeeded();
 
 // 去除 Electron 标识，使用标准 Chrome User-Agent，防止 Google Flow / Google 登录拦截
 const CLEAN_CHROME_UA =
@@ -27,7 +55,7 @@ function getChromeUserDataDir() {
 const CHROME_USER_DATA_DIR = getChromeUserDataDir();
 
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.muse.deskconsole');
+  app.setAppUserModelId('com.velox.desk');
 }
 
 const DEFAULT_TEMPLATES = [
@@ -547,8 +575,8 @@ async function callAppsScriptBridge({ url, action, payload }) {
 
 async function exportBackupFile(currentState) {
   const res = await dialog.showSaveDialog(mainWindow, {
-    title: '导出 Muse 指挥台配置备份',
-    defaultPath: `muse-console-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    title: '导出 Velo X 配置备份',
+    defaultPath: `velo-x-backup-${new Date().toISOString().slice(0, 10)}.json`,
     filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
   });
   if (res.canceled || !res.filePath) return { ok: false, canceled: true };
@@ -558,7 +586,7 @@ async function exportBackupFile(currentState) {
 
 async function importBackupFile() {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '选择要恢复的 Muse 指挥台配置备份',
+    title: '选择要恢复的 Velo X 配置备份',
     properties: ['openFile'],
     filters: [{ name: 'JSON 备份文件', extensions: ['json'] }]
   });
@@ -590,7 +618,7 @@ function openInSharedViewerWindow(url, partition = 'persist:muse_viewer_shared',
       minWidth: 980,
       minHeight: 680,
       backgroundColor: '#0d1117',
-      title: 'Muse 云端与表格大屏工作窗',
+      title: 'Velo X 云端与表格大屏工作窗',
       webPreferences: {
         preload: path.join(__dirname, 'viewer-preload.js'),
         contextIsolation: true,
@@ -786,7 +814,7 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
-    minWidth: 1120,
+    minWidth: 760,
     minHeight: 700,
     backgroundColor: '#0b1120',
     webPreferences: {
@@ -858,7 +886,7 @@ ipcMain.handle('power:setKeepAwake', (_event, enabled) => {
 
 ipcMain.handle('system:notify', (_event, payload) => {
   try {
-    const title = String(payload?.title || 'Muse 指挥台提醒');
+    const title = String(payload?.title || 'Velo X 提醒');
     const body = String(payload?.body || '');
     const urgent = Boolean(payload?.urgent);
     if (Notification.isSupported()) {
@@ -1810,18 +1838,20 @@ ipcMain.handle('videokit:status', async (_event, payload = {}) => {
   }
 });
 
-ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
-  const sourceDir = String(payload.sourceDir || '').trim();
-  const port = Number(payload.port) || 5080;
+let vkChromeProc = null;
+
+async function startVideoKitServerInternal(sourceDir, port = 5080) {
+  const cleanDir = String(sourceDir || '').trim();
+  const p = Number(port) || 5080;
   try {
-    const health = await vkHttpRequest(port, '/api/health', 'GET', null, 1500);
+    const health = await vkHttpRequest(p, '/api/health', 'GET', null, 1500);
     if (health.status === 200) {
-      pushVkLog('info', `🟢 检测到 VideoKit 已在 localhost:${port} 运行`);
-      return { ok: true, alreadyRunning: true, port, message: `VideoKit 本地服务已在 ${port} 端口运行` };
+      pushVkLog('info', `🟢 检测到 VideoKit 已在 localhost:${p} 运行`);
+      return { ok: true, alreadyRunning: true, port: p, message: `VideoKit 本地服务已在 ${p} 端口运行` };
     }
   } catch (_) {}
 
-  if (!sourceDir || !fs.existsSync(path.join(sourceDir, 'bin', 'videokit-web-server.cjs'))) {
+  if (!cleanDir || !fs.existsSync(path.join(cleanDir, 'bin', 'videokit-web-server.cjs'))) {
     const msg = '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录';
     pushVkLog('error', msg);
     return { ok: false, message: msg };
@@ -1839,13 +1869,13 @@ ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
   const env = {
     ...process.env,
     ELECTRON_OVERRIDE_DIST_PATH: '/tmp',
-    VIDEOKIT_WEB_PORT: String(port)
+    VIDEOKIT_WEB_PORT: String(p)
   };
   delete env.ELECTRON_RUN_AS_NODE;
 
-  pushVkLog('info', `🚀 正在启动本地 VideoKit 服务（端口 ${port}）...`);
+  pushVkLog('info', `🚀 正在启动本地 VideoKit 服务（端口 ${p}）...`);
   vkServerProc = spawn(nodeBin, ['bin/videokit-web-server.cjs'], {
-    cwd: sourceDir,
+    cwd: cleanDir,
     env,
     stdio: 'ignore',
     detached: false
@@ -1857,15 +1887,249 @@ ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
   for (let i = 0; i < 16; i += 1) {
     await new Promise((r) => setTimeout(r, 500));
     try {
-      const h = await vkHttpRequest(port, '/api/health', 'GET', null, 1000);
+      const h = await vkHttpRequest(p, '/api/health', 'GET', null, 1000);
       if (h.status === 200) {
-        pushVkLog('ok', `✅ VideoKit 本地服务已启动（http://localhost:${port}）`);
-        return { ok: true, port, message: `VideoKit 本地服务已启动（http://localhost:${port}）` };
+        pushVkLog('ok', `✅ VideoKit 本地服务已启动（http://localhost:${p}）`);
+        return { ok: true, port: p, message: `VideoKit 本地服务已启动（http://localhost:${p}）` };
       }
     } catch (_) {}
   }
   pushVkLog('error', '❌ VideoKit 服务启动超时');
   return { ok: false, message: 'VideoKit 服务启动超时，请确认该目录已运行过 npm install 与 npm run build:web' };
+}
+
+function detectDedicatedChromeBinary(customPath = '') {
+  const custom = String(customPath || '').trim();
+  if (custom) {
+    if (process.platform === 'darwin' && custom.endsWith('.app') && fs.existsSync(custom)) {
+      const macosDir = path.join(custom, 'Contents', 'MacOS');
+      if (fs.existsSync(macosDir)) {
+        const bins = fs.readdirSync(macosDir).filter((f) => !f.startsWith('.'));
+        if (bins.length > 0) return path.join(macosDir, bins[0]);
+      }
+    }
+    if (fs.existsSync(custom)) return custom;
+  }
+
+  const home = os.homedir();
+  const candidates = process.platform === 'darwin'
+    ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        path.join(home, 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+        '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+      ]
+    : process.platform === 'win32'
+      ? [
+          path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Chromium', 'Application', 'chrome.exe'),
+          path.join(process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          path.join(process.env.PROGRAMFILES || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+        ]
+      : [
+          '/usr/bin/google-chrome',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser'
+        ];
+
+  for (const cand of candidates) {
+    try {
+      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    } catch (_) {}
+  }
+  return '';
+}
+
+function getDedicatedChromeProfileDir(customProfileDir = '') {
+  const custom = String(customProfileDir || '').trim();
+  const dir = custom || path.join(app.getPath('userData'), 'vk-dedicated-chrome-profile');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function collectUnpackedChromeExtensions(rawExtDirs = '') {
+  const raw = String(rawExtDirs || '').trim();
+  if (!raw) return [];
+  const parts = raw.split(/[\r\n,;]+/).map((s) => s.trim()).filter(Boolean);
+  const found = [];
+  const seen = new Set();
+  for (const dir of parts) {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      if (fs.existsSync(path.join(dir, 'manifest.json'))) {
+        const resolved = path.resolve(dir);
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          found.push(resolved);
+        }
+        continue;
+      }
+      // 如果选的是包含多个插件子文件夹的父目录，自动扫描子目录里的 manifest.json
+      const children = fs.readdirSync(dir, { withFileTypes: true });
+      for (const ent of children) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+        const sub = path.join(dir, ent.name);
+        if (fs.existsSync(path.join(sub, 'manifest.json'))) {
+          const resolved = path.resolve(sub);
+          if (!seen.has(resolved)) {
+            seen.add(resolved);
+            found.push(resolved);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return found;
+}
+
+ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
+  return await startVideoKitServerInternal(payload.sourceDir, payload.port);
+});
+
+ipcMain.handle('videokit:chromeStatus', async (_event, payload = {}) => {
+  const profileDir = getDedicatedChromeProfileDir(payload.profileDir);
+  const detectedChrome = detectDedicatedChromeBinary(payload.chromePath);
+  return {
+    ok: true,
+    running: Boolean(vkChromeProc && !vkChromeProc.killed),
+    profileDir,
+    detectedChrome
+  };
+});
+
+ipcMain.handle('videokit:openChromeProfileDir', async (_event, payload = {}) => {
+  const profileDir = getDedicatedChromeProfileDir(payload.profileDir);
+  await shell.openPath(profileDir);
+  return { ok: true, profileDir };
+});
+
+ipcMain.handle('videokit:launchChrome', async (_event, payload = {}) => {
+  const port = Number(payload.port) || 5080;
+  const sourceDir = String(payload.sourceDir || '').trim();
+  const chromeBin = detectDedicatedChromeBinary(payload.chromePath);
+  if (!chromeBin) {
+    const msg = '未检测到本机 Chrome/Chromium 浏览器，请先安装 Google Chrome';
+    pushVkLog('error', `❌ ${msg}`);
+    return { ok: false, message: msg };
+  }
+
+  // 启动专属剪辑窗前自动确保 5080 服务已运行
+  if (payload.autoStartServer !== false) {
+    let running = false;
+    try {
+      const h = await vkHttpRequest(port, '/api/health', 'GET', null, 1500);
+      running = h.status === 200;
+    } catch (_) {}
+    if (!running && sourceDir) {
+      const startRes = await startVideoKitServerInternal(sourceDir, port);
+      if (!startRes.ok) {
+        pushVkLog('warn', `⚠️ 自动启动 5080 服务未成功（${startRes.message}），仍将打开专属 Chrome 窗口`);
+      }
+    }
+  }
+
+  const profileDir = getDedicatedChromeProfileDir(payload.profileDir);
+  const extDirs = collectUnpackedChromeExtensions(payload.extDir);
+  const snapSplit = payload.snapSplit !== false;
+  const openExtensionsPage = Boolean(payload.openExtensionsPage);
+
+  // 计算左右贴边分屏坐标
+  let winX = 80;
+  let winY = 40;
+  let winW = 1120;
+  let winH = 820;
+  try {
+    const wa = screen.getPrimaryDisplay().workArea;
+    if (snapSplit && wa && wa.width >= 1200) {
+      const leftW = Math.max(760, Math.round(wa.width * 0.48));
+      winW = Math.max(580, wa.width - leftW);
+      winH = wa.height;
+      winX = wa.x + leftW;
+      winY = wa.y;
+      if (mainWindow && !mainWindow.isDestroyed() && !openExtensionsPage) {
+        if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+        if (mainWindow.isMaximized()) mainWindow.unmaximize();
+        mainWindow.setBounds({ x: wa.x, y: wa.y, width: leftW, height: wa.height }, true);
+      }
+    } else if (wa) {
+      winW = Math.min(1280, Math.round(wa.width * 0.72));
+      winH = Math.min(900, Math.round(wa.height * 0.88));
+      winX = wa.x + Math.max(0, wa.width - winW - 24);
+      winY = wa.y + 24;
+    }
+  } catch (_) {}
+
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--new-window',
+    `--window-position=${winX},${winY}`,
+    `--window-size=${winW},${winH}`
+  ];
+
+  if (extDirs.length > 0) {
+    args.push(`--load-extension=${extDirs.join(',')}`);
+  }
+
+  if (openExtensionsPage) {
+    args.push('chrome://extensions');
+  } else {
+    args.push(`http://localhost:${port}`);
+  }
+
+  try {
+    const child = spawn(chromeBin, args, {
+      stdio: 'ignore',
+      detached: false
+    });
+    vkChromeProc = child;
+    child.on('exit', () => {
+      if (vkChromeProc === child) vkChromeProc = null;
+    });
+    child.on('error', (err) => {
+      pushVkLog('error', `❌ 专属剪辑 Chrome 启动异常：${err.message || err}`);
+      if (vkChromeProc === child) vkChromeProc = null;
+    });
+
+    const extNote = extDirs.length > 0
+      ? `｜已尝试预装 ${extDirs.length} 个本地插件（若新版 Chrome 限制命令行加载，点「打开专属窗扩展管理」加载一次即可永久保留）`
+      : '';
+    pushVkLog(
+      'ok',
+      `🌐 已启动专属独立剪辑 Chrome → ${openExtensionsPage ? 'chrome://extensions' : `http://localhost:${port}`}${extNote}`
+    );
+    return {
+      ok: true,
+      chromeBin,
+      profileDir,
+      extCount: extDirs.length,
+      message: openExtensionsPage
+        ? '已在专属剪辑 Chrome 中打开扩展管理页（chrome://extensions）'
+        : `已贴边启动专属剪辑 Chrome（http://localhost:${port}）`
+    };
+  } catch (err) {
+    const msg = `启动专属剪辑 Chrome 失败：${err.message || err}`;
+    pushVkLog('error', `❌ ${msg}`);
+    return { ok: false, message: msg };
+  }
+});
+
+ipcMain.handle('videokit:stopChrome', async () => {
+  if (vkChromeProc && !vkChromeProc.killed) {
+    try { vkChromeProc.kill(); } catch (_) {}
+    vkChromeProc = null;
+    pushVkLog('info', '⏹ 已关闭由工作台托管的专属剪辑 Chrome');
+    return { ok: true, message: '已关闭专属剪辑 Chrome' };
+  }
+  return { ok: true, message: '当前没有由工作台托管运行中的专属剪辑 Chrome' };
 });
 
 ipcMain.handle('videokit:stopServer', async () => {

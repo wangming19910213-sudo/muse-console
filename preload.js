@@ -24,6 +24,10 @@ contextBridge.exposeInMainWorld('deskAPI', {
   vkScanWatchNow: (payload) => ipcRenderer.invoke('videokit:scanWatchNow', payload),
   vkGetLogs: () => ipcRenderer.invoke('videokit:getLogs'),
   vkClearLogs: () => ipcRenderer.invoke('videokit:clearLogs'),
+  vkLaunchChrome: (payload) => ipcRenderer.invoke('videokit:launchChrome', payload),
+  vkStopChrome: () => ipcRenderer.invoke('videokit:stopChrome'),
+  vkChromeStatus: (payload) => ipcRenderer.invoke('videokit:chromeStatus', payload),
+  vkOpenChromeProfileDir: (payload) => ipcRenderer.invoke('videokit:openChromeProfileDir', payload),
   onVkLog: (cb) => {
     const handler = (_event, entry) => cb(entry);
     ipcRenderer.on('videokit:log', handler);

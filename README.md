@@ -1,15 +1,19 @@
-# Muse 多账号指挥台 v0.15.5（GitHub Actions 双端自动打包版）
+# Velo X v0.15.10（双端自动打包版）
 
-## 一键在云端同时编译 Windows (.exe) 和 macOS (.dmg) 独立安装包
-使用本仓库模板，不需要本机有 Windows 电脑，分发给别人时对方也**无需安装 Node.js 或任何环境**。
+## 一键编译 Windows (.exe) 和 macOS (.dmg) 独立安装包
+使用本仓库模板，分发给团队成员时对方**无需安装 Node.js 或任何运行环境**。
 
-### 使用步骤
-1. 在 GitHub 上新建一个 **Private（私有）仓库**（代码不公开）。
-2. 把本文件夹里的全部文件上传到该仓库（确保 `.github/workflows/build.yml` 在仓库根目录里）。
-3. 打开仓库顶部的 **Actions** 标签页 → 左侧点击 **Build Windows & macOS Desktop Apps** → 点击右侧 **Run workflow** 按钮。
-4. 等待约 3～5 分钟，任务变绿后点进去，在页面最底部的 **Artifacts** 区域即可直接下载：
-   - `Muse-Console-Windows`：包含 Windows 安装版 `.exe` + 绿色免安装便携版 `.exe`
-   - `Muse-Console-macOS`：包含 Apple 芯片（M1/M2/M3/M4）和 Intel 芯片的 `.dmg` 安装包
+### 云端打包步骤（GitHub Actions）
+1. 在 GitHub 上将本文件夹内的全部文件覆盖上传至你的私有仓库（确保 `.github/workflows/build.yml` 中 macOS 的 `runs-on` 设为 `macos-15`）。
+2. 打开仓库顶部的 **Actions** 标签页 → 左侧点击打包工作流 → 点击右侧 **Run workflow** 按钮。
+3. 编译完成后在页面底部的 **Artifacts** 区域即可下载 Windows 与 macOS 安装包。
 
-### 进阶：自动生成 Release 下载页
-如果你用 Git 推送一个版本标签（如 `git tag v0.15.5 && git push origin v0.15.5`），GitHub Actions 会自动创建一个 Release 页面并把所有安装包挂上去。
+### macOS 本机快速打包（1～2 分钟出包）
+在终端进入本文件夹后运行：
+```bash
+npm install && npm run dist:mac
+```
+成品 `.dmg` 位于 `dist/` 目录（如 `Velo-X-0.15.10-Mac-arm64.dmg`）。
+
+### 旧版数据无损迁移
+首次打开 Velo X 时，会自动检测并迁移旧版目录中的全部账号配置、配方库、审批规则及已登录 Cookie，无需重新登录。
