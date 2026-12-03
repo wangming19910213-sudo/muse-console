@@ -7316,7 +7316,7 @@ function autoWakeConfiguredAccounts() {
 })();
 
 
-/* ================= VideoKit 本地剪辑桥接（方案 1 + 2 + 3 · v0.15.6） ================= */
+/* ================= VideoKit 本地剪辑桥接（方案 1 + 2 + 3 · v0.15.8） ================= */
 const vkProcessedMsgKeys = new Set();
 
 function getVideoKitConfig() {
@@ -7332,10 +7332,14 @@ function getVideoKitConfig() {
       replyTemplate: '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。',
       watchEnabled: false,
       watchRoot: '',
+      alignLanguage: 'auto',
+      voiceBgVolume: 0,
       recipes: []
     };
   }
   if (!Array.isArray(state.videoKit.recipes)) state.videoKit.recipes = [];
+  if (!state.videoKit.alignLanguage) state.videoKit.alignLanguage = 'auto';
+  if (!Number.isFinite(Number(state.videoKit.voiceBgVolume))) state.videoKit.voiceBgVolume = 0;
   return state.videoKit;
 }
 
@@ -7400,9 +7404,13 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
 
   const afterTag = incomingMsg.slice(incomingMsg.indexOf(tag) + tag.length).trim();
   let videoPath = '';
+  let audioPath = '';
   let preset = '';
   let srtPath = '';
   let srtText = '';
+  let txtPath = '';
+  let scriptText = '';
+  let alignLanguage = cfg.alignLanguage || 'auto';
   let overrides = {};
 
   if (afterTag.startsWith('{') || afterTag.startsWith('```')) {
@@ -7413,14 +7421,25 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       return;
     }
     try {
-      // 去除换行导致的字符串意外折断
       const normalizedJson = jsonBlock.replace(/\r?\n/g, ' ');
       const obj = JSON.parse(normalizedJson);
       videoPath = obj.video || obj.videoPath || '';
+      audioPath = obj.audio || obj.audioPath || obj.voice || obj.voicePath || '';
       preset = obj.preset || obj.subtitlePreset || '';
       srtPath = obj.srt || obj.srtPath || '';
       srtText = obj.srtText || '';
-      const { video, videoPath: _vp, preset: _pr, subtitlePreset: _sp, srt, srtPath: _srp, srtText: _st, ...rest } = obj;
+      txtPath = obj.txt || obj.txtPath || obj.script || obj.scriptPath || '';
+      scriptText = obj.scriptText || '';
+      if (obj.language || obj.lang) alignLanguage = obj.language || obj.lang;
+      const {
+        video, videoPath: _vp,
+        audio, audioPath: _ap, voice, voicePath: _vo,
+        preset: _pr, subtitlePreset: _sp,
+        srt, srtPath: _srp, srtText: _st,
+        txt, txtPath: _tp, script, scriptPath: _scp, scriptText: _sct,
+        language, lang,
+        ...rest
+      } = obj;
       overrides = rest;
     } catch (e) {
       showToast(`⚠️ [${account.name}] [VK渲染] JSON 解析失败：${e.message}`, 4000);
@@ -7431,7 +7450,17 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     const parts = firstLine.split('|').map((s) => s.trim());
     videoPath = parts[0] || '';
     preset = parts[1] || '';
-    srtPath = parts[2] || '';
+    const third = parts[2] || '';
+    const fourth = parts[3] || '';
+    if (/\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(third)) {
+      audioPath = third;
+      if (/\.txt$/i.test(fourth)) txtPath = fourth;
+      else if (/\.srt$/i.test(fourth)) srtPath = fourth;
+    } else if (/\.txt$/i.test(third)) {
+      txtPath = third;
+    } else {
+      srtPath = third;
+    }
   }
 
   if (!videoPath) {
@@ -7444,8 +7473,13 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     const res = await window.deskAPI.vkRenderTask({
       port: cfg.port || 5080,
       videoPath,
+      audioPath,
       srtPath,
       srtText,
+      txtPath,
+      scriptText,
+      alignLanguage,
+      voiceBgVolume: Number.isFinite(Number(cfg.voiceBgVolume)) ? Number(cfg.voiceBgVolume) : 0,
       preset,
       outputDir: cfg.outputDir || '',
       syncDir: cfg.syncDir || cfg.watchRoot || '',
@@ -7488,6 +7522,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   const replyTplInput = document.getElementById('vkReplyTemplateInput');
   const watchToggle = document.getElementById('vkWatchEnabledToggle');
   const watchRootInput = document.getElementById('vkWatchRootInput');
+  const alignLangSelect = document.getElementById('vkAlignLangSelect');
+  const voiceBgVolumeSelect = document.getElementById('vkVoiceBgVolumeSelect');
   const presetBox = document.getElementById('vkPresetPreviewBox');
   const recipeNameInput = document.getElementById('vkRecipeNameInput');
   const recipeBaseInput = document.getElementById('vkRecipeBaseInput');
@@ -7579,6 +7615,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     replyTplInput.value = cfg.replyTemplate || '✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。';
     watchToggle.checked = Boolean(cfg.watchEnabled);
     watchRootInput.value = cfg.watchRoot || '';
+    if (alignLangSelect) alignLangSelect.value = cfg.alignLanguage || 'auto';
+    if (voiceBgVolumeSelect) voiceBgVolumeSelect.value = String(cfg.voiceBgVolume ?? 0);
     editingRecipes = Array.isArray(cfg.recipes) ? cfg.recipes.map((x) => ({ ...x })) : [];
     renderRecipeList();
     modal.classList.remove('hidden');
@@ -7683,11 +7721,13 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     const recipeNames = editingRecipes.map((r) => r.name);
     const presetHint = recipeNames.length > 0 ? recipeNames.join(' / ') : 'se-01';
     const ruleMsg = [
-      '【VideoKit 自动字幕压制协作规范】',
-      '1. 请先将生成的视频 (.mp4) 和同名标准字幕 (.srt) 上传到团队 Google Drive 同步目录（不要只发 /home/hatch 云端路径）。',
-      '2. 若使用自动监控文件夹：直接把成对的 .mp4 和 .srt 上传到对应预设名称的子文件夹即可，系统每 6 秒自动压制出片，无需再发指令。',
-      `3. 若需要指令触发压制并等待回执，请严格按以下格式单独输出一行（文件名与 Google Drive 里一致）：`,
-      `${tag} {"video":"0212.mp4","srt":"0212.srt","preset":"${recipeNames[0] || 'se-01'}"}`,
+      '【VideoKit 全自动对齐与字幕压制协作规范】',
+      '1. 请将同名素材上传到团队 Google Drive 待压制目录的对应预设子文件夹（不要只发 /home/hatch 云端路径）：',
+      '   • 方式一（推荐·免做SRT）：同名视频 (.mp4) + 人声音频 (.mp3/.wav) + 纯文本文案 (.txt)，系统会自动对齐时间轴并混音出片。',
+      '   • 方式二（已有字幕）：同名视频 (.mp4) + 字幕 (.srt)。',
+      '2. 若使用自动监控文件夹：上传到位后无需再发指令，后台会自动压制并归档到 _已处理。',
+      '3. 若需要指令触发并等待回执，请严格按以下格式单独输出一行（文件名与 Google Drive 一致）：',
+      `${tag} {"video":"01.mp4","audio":"01.mp3","txt":"01.txt","preset":"${recipeNames[0] || 'se-01'}"}`,
       `可用配方/预设参考：${presetHint}。输出后请等待系统回复“已完成字幕压制”再继续下一步。`
     ].join('\n');
 
@@ -7707,6 +7747,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       outputDir: outputDirInput.value.trim(),
       port: Number(portInput.value) || 5080,
       sourceDir: sourceDirInput.value.trim(),
+      alignLanguage: alignLangSelect ? alignLangSelect.value : 'auto',
+      voiceBgVolume: voiceBgVolumeSelect ? Number(voiceBgVolumeSelect.value) : 0,
       recipes: editingRecipes
     });
   });
@@ -7728,6 +7770,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       replyTemplate: replyTplInput.value.trim(),
       watchEnabled: watchToggle.checked,
       watchRoot: watchRootInput.value.trim(),
+      alignLanguage: alignLangSelect ? alignLangSelect.value : 'auto',
+      voiceBgVolume: voiceBgVolumeSelect ? Number(voiceBgVolumeSelect.value) : 0,
       recipes: editingRecipes.map((x) => ({ ...x }))
     };
     await persist();
@@ -7737,6 +7781,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       outputDir: state.videoKit.outputDir,
       port: state.videoKit.port,
       sourceDir: state.videoKit.sourceDir,
+      alignLanguage: state.videoKit.alignLanguage,
+      voiceBgVolume: state.videoKit.voiceBgVolume,
       recipes: state.videoKit.recipes
     });
     showToast('💾 VideoKit 配置已保存并生效');
@@ -7752,6 +7798,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
         outputDir: cfg.outputDir || '',
         port: cfg.port || 5080,
         sourceDir: cfg.sourceDir || '',
+        alignLanguage: cfg.alignLanguage || 'auto',
+        voiceBgVolume: Number.isFinite(Number(cfg.voiceBgVolume)) ? Number(cfg.voiceBgVolume) : 0,
         recipes: cfg.recipes || []
       });
     }

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Muse 多账号指挥台 v0.15.7</title>
+  <title>Muse 多账号指挥台 v0.15.8</title>
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
@@ -21,7 +21,7 @@
         <div class="brand-logo">M</div>
         <div class="brand-text">
           <div class="brand-title">Muse 指挥台</div>
-          <div class="brand-sub">v0.15.7 · 置顶与最新排序</div>
+          <div class="brand-sub">v0.15.8 · 置顶与最新排序</div>
         </div>
       </div>
 
@@ -1112,12 +1112,12 @@
     <div id="videokitModal" class="modal hidden">
       <div class="modal-card" style="max-width: 780px; width: 94vw; max-height: 90vh; overflow-y: auto;">
         <div class="modal-header">
-          <h3>🎬 VideoKit 本地剪辑桥接（v0.15.7 · 本地接口直连）</h3>
+          <h3>🎬 VideoKit 本地剪辑桥接（v0.15.8 · 自动对齐人声与文案）</h3>
           <button id="vkCloseBtn" type="button" class="btn-ghost">✕</button>
         </div>
         <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
           <div style="padding:10px 12px; border-radius:10px; background:rgba(99,102,241,0.08); border:1px solid rgba(99,102,241,0.22); font-size:12.5px; line-height:1.6;">
-            <strong>架构说明：</strong>已直连 VideoKit 本地内核接口（<code>isolatedWysiwygExport</code>），无需公网链接。支持 <b>方案 1（浏览器操作）</b>、<b>方案 2（组员发 [VK渲染]）</b>、<b>方案 3（监控文件夹全自动出片）</b> 与 <b>自定义字幕配方库</b>。
+            <strong>全自动流水线：</strong>已直连 VideoKit 本地对齐（<code>subtitle/generate</code>）与渲染内核（<code>isolatedWysiwygExport</code>）。支持直接丢入 <b>视频 + 人声音频 + 文案(.txt)</b> 自动对齐出片，也支持 <b>视频 + .srt</b> 直接压制与 <b>视频 + 人声盲转</b>。
           </div>
 
           <!-- 方案 1：本地服务一键托管 -->
@@ -1144,7 +1144,7 @@
           <!-- 方案 2：Muse 指令参数桥接 -->
           <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-              <strong>2️⃣ Muse 指令参数桥接（方案 2 · 兼容多行 JSON 与纯文件名）</strong>
+              <strong>2️⃣ Muse 指令参数桥接（方案 2 · 支持视频+人声+文案或 SRT）</strong>
               <div style="display:flex; align-items:center; gap:10px;">
                 <button id="vkBroadcastRuleBtn" type="button" class="btn-secondary" style="padding:4px 10px; font-size:12px;">📢 一键通知全员 Muse</button>
                 <label style="font-size:12.5px;"><input id="vkBridgeEnabledToggle" type="checkbox" /> 启用指令自动渲染</label>
@@ -1166,25 +1166,49 @@
             </div>
             <input id="vkReplyTemplateInput" type="text" style="width:100%;" placeholder="自动回复模板" value="✅ VideoKit 已完成字幕压制并存入同步目录：{filename}（预设：{preset}），请继续下一步。" />
             <div style="margin-top:6px; font-size:11.5px; opacity:0.75; line-height:1.5;">
-              支持格式：<code>[VK渲染] {"video":"0212.mp4","srt":"0212.srt","preset":"思念-01"}</code>（可带 <code>"fontSize":68,"color":"#FFE600"</code>，自动兼容换行）。
+              支持格式：<code>[VK渲染] {"video":"01.mp4","audio":"01.mp3","txt":"01.txt","preset":"思念-01"}</code> 或 <code>{"video":"01.mp4","srt":"01.srt","preset":"思念-01"}</code>（兼容多行 JSON）。
             </div>
           </div>
 
           <!-- 方案 3：监控文件夹自动压制 -->
           <div style="border:1px solid var(--border, rgba(148,163,184,0.25)); border-radius:10px; padding:12px;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-              <strong>3️⃣ 监控文件夹自动压制（方案 3 · 丢入视频+同名SRT自动出片）</strong>
+              <strong>3️⃣ 监控文件夹全自动出片（方案 3 · 支持自动对齐人声+文案）</strong>
               <div style="display:flex; align-items:center; gap:10px;">
                 <button id="vkScanNowBtn" type="button" class="btn-secondary" style="padding:4px 10px; font-size:12px;">🔍 立即扫描一次</button>
                 <label style="font-size:12.5px;"><input id="vkWatchEnabledToggle" type="checkbox" /> 启用后台文件夹监控</label>
               </div>
             </div>
-            <div style="display:flex; gap:8px; align-items:center;">
+            <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
               <input id="vkWatchRootInput" type="text" placeholder="监控根目录（其下每个子文件夹名即 配方名 或 VideoKit 预设名）" style="flex:1;" />
               <button id="vkSelectWatchRootBtn" type="button" class="btn-secondary">选择目录</button>
             </div>
-            <div style="margin-top:6px; font-size:11.5px; opacity:0.75; line-height:1.5;">
-              用法：在监控根目录下建子文件夹（如 <code>se-01</code> 或下方配方库里的 <code>思念-01</code>），丢入 <code>0212.mp4</code> + <code>0212.srt</code>，后台每 6 秒自动压制并归档源文件到 <code>_已处理</code>。
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:6px; font-size:12px;">
+              <label style="display:flex; align-items:center; gap:6px;">
+                <span>语音对齐语言：</span>
+                <select id="vkAlignLangSelect" style="padding:4px 8px; border-radius:6px;">
+                  <option value="auto">自动识别（按文案判别乌/俄/中/英，盲转默认俄语）</option>
+                  <option value="russian">俄语 (Russian)</option>
+                  <option value="ukrainian">乌克兰语 (Ukrainian)</option>
+                  <option value="english">英语 (English)</option>
+                  <option value="chinese">中文 (Chinese)</option>
+                </select>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px;">
+                <span>独立人声时背景原声音量：</span>
+                <select id="vkVoiceBgVolumeSelect" style="padding:4px 8px; border-radius:6px;">
+                  <option value="0">0%（静音背景，仅留人声·推荐）</option>
+                  <option value="0.15">15%（微弱环境音）</option>
+                  <option value="0.3">30%（较低背景音）</option>
+                  <option value="1">100%（保留全部原视频声音）</option>
+                </select>
+              </label>
+            </div>
+            <div style="font-size:11.5px; opacity:0.78; line-height:1.55;">
+              往预设子文件夹（如 <code>思念-01</code> 或 <code>se-01</code>）丢入以下任意组合即可全自动出片并归档源文件到 <code>_已处理</code>：<br/>
+              • <b>模式 A（直接压制）</b>：<code>01.mp4</code> + <code>01.srt</code>（如有同名音频也会自动混音）<br/>
+              • <b>模式 B（自动对齐）</b>：<code>01.mp4</code> + <code>01.mp3/wav</code> + <code>01.txt</code>（自动调 VideoKit 对齐时间轴 + 混入人声出片）<br/>
+              • <b>模式 C（盲转识别）</b>：<code>01.mp4</code> + <code>01.mp3/wav</code>（无文案等待 15 秒后自动语音识别生成字幕出片）
             </div>
           </div>
 
