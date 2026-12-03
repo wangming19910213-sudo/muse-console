@@ -958,7 +958,7 @@ ipcMain.handle('system:clearWebCache', async (_event, partitions) => {
 });
 
 
-/* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3 · v0.15.6 本地直连版） ================= */
+/* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3 · v0.15.8 人声文案全自动对齐版） ================= */
 const { spawn } = require('child_process');
 const httpMod = require('http');
 
@@ -968,8 +968,12 @@ let vkWatchBusy = false;
 let vkWatchLastConfig = null;
 const vkProcessedFiles = new Set();
 const vkFailedCooldown = new Map();
-const vkMissingSrtNotified = new Set();
+const vkMissingNotified = new Set();
+const vkGraceFirstSeen = new Map();
+const vkFileStability = new Map();
 const vkLogs = [];
+
+const VK_AUDIO_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'];
 
 function pushVkLog(level, msg) {
   const now = new Date();
@@ -982,7 +986,7 @@ function pushVkLog(level, msg) {
     message: String(msg || '')
   };
   vkLogs.push(entry);
-  if (vkLogs.length > 150) vkLogs.shift();
+  if (vkLogs.length > 200) vkLogs.shift();
   try {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('videokit:log', entry);
@@ -1047,6 +1051,143 @@ function parseSrtToSegments(srtContent) {
     });
   }
   return segments;
+}
+
+function normalizeAlignLanguage(langInput, scriptText = '') {
+  const raw = String(langInput || '').trim().toLowerCase();
+  if (!raw || raw === 'auto') {
+    const txt = String(scriptText || '');
+    if (/[іїєґІЇЄҐ]/.test(txt)) return 'ukrainian';
+    if (/[а-яА-ЯёЁ]/.test(txt)) return 'russian';
+    if (/[\u4e00-\u9fff]/.test(txt)) return 'chinese';
+    if (/[a-zA-Z]{3,}/.test(txt)) return 'english';
+    return 'russian';
+  }
+  const aliasMap = {
+    ru: 'russian',
+    rus: 'russian',
+    russian: 'russian',
+    '俄语': 'russian',
+    '俄文': 'russian',
+    uk: 'ukrainian',
+    ua: 'ukrainian',
+    ukr: 'ukrainian',
+    ukrainian: 'ukrainian',
+    '乌克兰语': 'ukrainian',
+    '乌语': 'ukrainian',
+    en: 'english',
+    eng: 'english',
+    english: 'english',
+    '英语': 'english',
+    '英文': 'english',
+    zh: 'chinese',
+    cn: 'chinese',
+    chinese: 'chinese',
+    '中文': 'chinese'
+  };
+  return aliasMap[raw] || raw;
+}
+
+function findCompanionFileInDir(dirPath, baseName, exts = []) {
+  if (!dirPath || !baseName || !fs.existsSync(dirPath)) return '';
+  const targetBaseLower = baseName.toLowerCase();
+  const extSet = new Set(exts.map((e) => e.toLowerCase()));
+  try {
+    const files = fs.readdirSync(dirPath);
+    for (const f of files) {
+      if (f.startsWith('.')) continue;
+      const ext = path.extname(f).toLowerCase();
+      if (!extSet.has(ext)) continue;
+      const b = f.slice(0, f.length - ext.length).toLowerCase();
+      if (b === targetBaseLower) {
+        const full = path.join(dirPath, f);
+        if (fs.statSync(full).isFile()) return full;
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
+function isFileStableOnDisk(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0) return false;
+    const prev = vkFileStability.get(filePath);
+    const now = Date.now();
+    if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
+      vkFileStability.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, seenAt: now });
+      return false;
+    }
+    return now - prev.seenAt >= 2000;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function generateSrtViaVideoKit({ port = 5080, audioPath, scriptText = '', language = 'auto', musicMode = false }) {
+  const cleanScript = String(scriptText || '').replace(/^\uFEFF/, '').trim();
+  const resolvedLang = normalizeAlignLanguage(language, cleanScript);
+  const alignTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-vk-align-'));
+  const modeLabel = cleanScript ? '人声+文案精准对齐' : '纯人声语音识别(盲转)';
+
+  pushVkLog('info', `🎙️ 调用 VideoKit「${modeLabel}」：${path.basename(audioPath)}（语言：${resolvedLang}）...`);
+
+  try {
+    const payload = {
+      method: 'apiCall',
+      params: {
+        endpoint: 'subtitle/generate',
+        data: {
+          audio_path: audioPath,
+          language: resolvedLang,
+          source_text: cleanScript,
+          ignore_mismatch: true,
+          output_dir: alignTmpDir,
+          force: false,
+          music_mode: Boolean(musicMode)
+        }
+      }
+    };
+
+    const resp = await vkHttpRequest(port, '/api/web-bridge/rpc', 'POST', payload, 6 * 60 * 1000);
+    if (resp.status < 200 || resp.status >= 300 || !resp.json || !resp.json.ok) {
+      throw new Error(resp.json?.error || `VideoKit 字幕对齐请求异常 (HTTP ${resp.status})`);
+    }
+    const rpcRes = resp.json.result;
+    if (!rpcRes || !rpcRes.success) {
+      throw new Error(rpcRes?.error || 'VideoKit 语音转录/对齐失败');
+    }
+
+    const resData = rpcRes.data || {};
+    let srtFile = '';
+    if (Array.isArray(resData.files)) {
+      srtFile = resData.files.find((f) => /_source\.srt$/i.test(String(f)) && fs.existsSync(f))
+        || resData.files.find((f) => /\.srt$/i.test(String(f)) && fs.existsSync(f))
+        || '';
+    }
+    if (!srtFile && fs.existsSync(alignTmpDir)) {
+      const produced = fs.readdirSync(alignTmpDir).filter((f) => /\.srt$/i.test(f));
+      if (produced.length > 0) srtFile = path.join(alignTmpDir, produced[0]);
+    }
+    if (!srtFile || !fs.existsSync(srtFile)) {
+      throw new Error('VideoKit 对齐接口未生成 .srt 文件（请检查音频是否包含清晰人声）');
+    }
+
+    const srtText = fs.readFileSync(srtFile, 'utf-8');
+    const segs = parseSrtToSegments(srtText);
+    if (segs.length === 0) {
+      throw new Error('VideoKit 对齐生成的 .srt 内容为空');
+    }
+    pushVkLog('ok', `✅ ${modeLabel}完成：生成 ${segs.length} 条字幕（来源：${resData.transcription_source || 'VideoKit'}）`);
+    return {
+      srtText,
+      language: resolvedLang,
+      transcriptionSource: resData.transcription_source || 'VideoKit',
+      mode: cleanScript ? 'align' : 'blind'
+    };
+  } finally {
+    try { fs.rmSync(alignTmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
 }
 
 function findFileInDirs(fileNameOrPath, searchDirs = [], maxDepth = 3) {
@@ -1125,7 +1266,6 @@ async function loadVideoKitCustomPresets(port, sourceDir = '') {
     }
   };
 
-  // 1) 通过 VideoKit Web Bridge RPC 尝试读取持久化预设
   const candidateKeys = [
     'reels_custom_presets',
     'custom_presets',
@@ -1150,7 +1290,6 @@ async function loadVideoKitCustomPresets(port, sourceDir = '') {
     } catch (_) {}
   }
 
-  // 2) 扫描本地常见 VideoKit presets 目录里的 .json 文件
   const candidateDirs = [];
   if (sourceDir) {
     candidateDirs.push(path.join(sourceDir, 'presets'), path.join(sourceDir, 'userData', 'presets'));
@@ -1195,7 +1334,7 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
   const wanted = String(rawPresetName || '').trim();
   const wantedLower = wanted.toLowerCase();
 
-  // 优先级 1：指挥台内置「字幕配方库」（100% 精准复刻自定义字号/颜色/自建预设）
+  // 优先级 1：指挥台内置「字幕配方库」
   if (wanted && Array.isArray(recipes)) {
     const hit = recipes.find((r) => String(r?.name || '').trim().toLowerCase() === wantedLower);
     if (hit) {
@@ -1218,7 +1357,7 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
     }
   }
 
-  // 优先级 2：VideoKit 本地持久化自定义预设（如在网页里保存的「思念-01」）
+  // 优先级 2：VideoKit 本地持久化自定义预设
   if (wanted) {
     try {
       const customMap = await loadVideoKitCustomPresets(port, sourceDir);
@@ -1250,7 +1389,6 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
           { map: res.json.scroll_presets || {}, kind: 'scroll' },
           { map: res.json.overlay_presets || {}, kind: 'overlay' }
         ];
-        // 先精确匹配 ID
         for (const b of buckets) {
           for (const [id, meta] of Object.entries(b.map)) {
             if (id.toLowerCase() === wantedLower) {
@@ -1264,7 +1402,6 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
             }
           }
         }
-        // 再匹配中文显示名 / label / title
         for (const b of buckets) {
           for (const [id, meta] of Object.entries(b.map)) {
             const labels = [meta?.name, meta?.label, meta?.title, meta?.displayName, meta?.cnName]
@@ -1285,7 +1422,6 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
     } catch (_) {}
   }
 
-  // 兜底：直接原样传入（若未指定则使用 se-01）
   const fallbackId = wanted || 'se-01';
   return {
     presetId: !fallbackId.startsWith('sc-') && !fallbackId.startsWith('ov-') ? fallbackId : undefined,
@@ -1299,11 +1435,17 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
 async function runVideoKitRenderJob({
   port = 5080,
   videoPath,
-  srtPath,
-  srtText,
-  preset,
-  outputDir,
-  outputName,
+  audioPath = '',
+  voicePath: explicitVoicePath = '',
+  srtPath = '',
+  srtText = '',
+  txtPath = '',
+  scriptText = '',
+  alignLanguage = 'auto',
+  voiceBgVolume = 0,
+  preset = '',
+  outputDir = '',
+  outputName = '',
   syncDir = '',
   watchRoot = '',
   sourceDir = '',
@@ -1313,50 +1455,113 @@ async function runVideoKitRenderJob({
   const p = Number(port) || 5080;
   const searchDirs = [syncDir, watchRoot, outputDir].filter(Boolean);
 
-  // 1) 解析本地真实视频路径（兼容纯文件名或云端虚拟路径自动按文件名匹配本地 Google Drive 目录）
+  // 1) 解析本地真实视频路径
   const resolvedVideo = findFileInDirs(videoPath, searchDirs, 3);
   if (!resolvedVideo) {
     const errMsg = `本地未找到视频文件：${videoPath}（请确认已同步到本地 Google Drive 目录）`;
     pushVkLog('error', errMsg);
     throw new Error(errMsg);
   }
+  const videoDir = path.dirname(resolvedVideo);
+  const videoBase = path.basename(resolvedVideo, path.extname(resolvedVideo));
 
-  // 2) 解析字幕（支持直接传 srtText、传 srtPath、或自动匹配同目录下同名 .srt）
+  // 2) 解析独立人声音频（支持显式传入，或自动匹配同目录同名 .mp3/.wav/.m4a 等）
+  const rawVoiceArg = explicitVoicePath || audioPath || overrides?.voicePath || overrides?.audioPath || overrides?.audio || overrides?.voice || '';
+  let resolvedVoice = '';
+  if (rawVoiceArg) {
+    resolvedVoice = findFileInDirs(rawVoiceArg, [videoDir, ...searchDirs], 3);
+  }
+  if (!resolvedVoice) {
+    resolvedVoice = findCompanionFileInDir(videoDir, videoBase, VK_AUDIO_EXTS);
+  }
+
+  // 3) 解析字幕：优先用已有 SRT；无 SRT 时自动调 VideoKit「人声+文案对齐」或「纯人声盲转」
   let finalSrtText = String(srtText || '');
   let resolvedSrt = '';
+  let generatedSrtText = '';
+  let subtitleMode = 'srt';
+
   if (!finalSrtText) {
     if (srtPath) {
-      resolvedSrt = findFileInDirs(srtPath, [path.dirname(resolvedVideo), ...searchDirs], 3);
+      resolvedSrt = findFileInDirs(srtPath, [videoDir, ...searchDirs], 3);
     }
     if (!resolvedSrt) {
-      const sameDirSrt = resolvedVideo.replace(/\.[^.]+$/, '.srt');
-      if (fs.existsSync(sameDirSrt)) resolvedSrt = sameDirSrt;
+      resolvedSrt = findCompanionFileInDir(videoDir, videoBase, ['.srt']);
     }
     if (resolvedSrt && fs.existsSync(resolvedSrt)) {
       finalSrtText = fs.readFileSync(resolvedSrt, 'utf-8');
     }
   }
 
+  if (!finalSrtText.trim()) {
+    let finalScriptText = String(scriptText || overrides?.scriptText || '').trim();
+    const rawTxtArg = txtPath || overrides?.txtPath || overrides?.txt || overrides?.scriptPath || overrides?.script || '';
+    if (!finalScriptText) {
+      let resolvedTxt = '';
+      if (rawTxtArg) {
+        resolvedTxt = findFileInDirs(rawTxtArg, [videoDir, ...searchDirs], 3);
+      }
+      if (!resolvedTxt) {
+        resolvedTxt = findCompanionFileInDir(videoDir, videoBase, ['.txt']);
+      }
+      if (resolvedTxt && fs.existsSync(resolvedTxt)) {
+        finalScriptText = fs.readFileSync(resolvedTxt, 'utf-8').trim();
+      } else if (typeof overrides?.text === 'string' && overrides.text.trim() && !/\.txt$/i.test(overrides.text.trim())) {
+        finalScriptText = overrides.text.trim();
+      }
+    }
+
+    const targetAudioForAlign = resolvedVoice || resolvedVideo;
+    const langChoice = overrides?.language || overrides?.lang || alignLanguage || 'auto';
+
+    if (finalScriptText || resolvedVoice || overrides?.allowBlindTranscribe === true) {
+      const aligned = await generateSrtViaVideoKit({
+        port: p,
+        audioPath: targetAudioForAlign,
+        scriptText: finalScriptText,
+        language: langChoice,
+        musicMode: Boolean(overrides?.music_mode || overrides?.musicMode)
+      });
+      finalSrtText = aligned.srtText;
+      generatedSrtText = aligned.srtText;
+      subtitleMode = aligned.mode;
+    }
+  }
+
   const segments = parseSrtToSegments(finalSrtText);
   if (segments.length === 0) {
-    const errMsg = `未解析到有效 SRT 字幕内容（文件：${resolvedSrt || srtPath || '未提供'}）`;
+    const errMsg = `未解析到有效字幕（既无 .srt，也未提供人声音频/文案供自动对齐）`;
     pushVkLog('error', errMsg);
     throw new Error(errMsg);
   }
 
-  // 3) 解析预设（配方库 > VideoKit自定义持久化 > 内置编号/中文名）
+  // 4) 解析预设（配方库 > VideoKit自定义持久化 > 内置编号/中文名）
   const resolvedPreset = await resolveVideoKitPreset(p, preset, recipes, sourceDir);
 
-  // 4) 合并样式覆盖（配方样式 + 单次指令微调）
+  // 5) 合并样式覆盖（过滤非样式字段）
   const {
     targetWidth,
     width,
     fps,
     bgVolume,
-    voicePath,
+    voicePath: _vp2,
+    audioPath: _ap2,
+    audio: _au2,
+    voice: _vo2,
     voiceVolume,
     bgmPath,
     bgmVolume,
+    txtPath: _tp2,
+    txt: _tx2,
+    scriptPath: _sp2,
+    script: _sc2,
+    scriptText: _st2,
+    text: _tt2,
+    language: _lg2,
+    lang: _ln2,
+    music_mode: _mm1,
+    musicMode: _mm2,
+    allowBlindTranscribe: _abt,
     intro,
     intro_preset,
     intro_style,
@@ -1369,14 +1574,18 @@ async function runVideoKitRenderJob({
   } = overrides || {};
   const mergedStyle = { ...(resolvedPreset.style || {}), ...(styleOverrides || {}) };
 
-  // 5) 输出路径
+  // 6) 输出路径
   const outDir = outputDir && String(outputDir).trim()
     ? String(outputDir).trim()
-    : path.join(path.dirname(resolvedVideo), '_成品输出');
+    : path.join(videoDir, '_成品输出');
   fs.mkdirSync(outDir, { recursive: true });
   const safePresetTag = String(preset || resolvedPreset.presetId || 'vk').replace(/[\\/:*?"<>|]/g, '_');
-  const baseName = outputName || `${path.basename(resolvedVideo, path.extname(resolvedVideo))}_${safePresetTag}.mp4`;
+  const baseName = outputName || `${videoBase}_${safePresetTag}.mp4`;
   const destPath = path.join(outDir, baseName);
+
+  // 有独立人声音频时默认按配置静音背景原声（voiceBgVolume 默认 0），人声音量 1；无独立人声时保留视频原声 1
+  const defaultBgVol = resolvedVoice ? (Number.isFinite(Number(voiceBgVolume)) ? Number(voiceBgVolume) : 0) : 1;
+  const finalBgVol = Number.isFinite(Number(bgVolume)) ? Number(bgVolume) : defaultBgVol;
 
   const rpcParams = {
     requestId: `muse-${Date.now()}`,
@@ -1384,7 +1593,7 @@ async function runVideoKitRenderJob({
     outputPath: destPath,
     targetWidth: Number(targetWidth || width) === 1080 ? 1080 : 720,
     fps: [24, 25, 30].includes(Number(fps)) ? Number(fps) : 30,
-    bgVolume: Number.isFinite(Number(bgVolume)) ? Number(bgVolume) : 1,
+    bgVolume: finalBgVol,
     showSubtitle: true,
     segments,
     style: mergedStyle
@@ -1392,8 +1601,12 @@ async function runVideoKitRenderJob({
   if (resolvedPreset.presetId) rpcParams.preset = resolvedPreset.presetId;
   if (resolvedPreset.scrollPresetId) rpcParams.scroll_preset = resolvedPreset.scrollPresetId;
   if (resolvedPreset.overlayPresetId) rpcParams.overlay_group_preset = resolvedPreset.overlayPresetId;
-  if (voicePath) rpcParams.voicePath = voicePath;
-  if (Number.isFinite(Number(voiceVolume))) rpcParams.voiceVolume = Number(voiceVolume);
+  if (resolvedVoice) {
+    rpcParams.voicePath = resolvedVoice;
+    rpcParams.voiceVolume = Number.isFinite(Number(voiceVolume)) ? Number(voiceVolume) : 1;
+  } else if (Number.isFinite(Number(voiceVolume))) {
+    rpcParams.voiceVolume = Number(voiceVolume);
+  }
   if (bgmPath) rpcParams.bgmPath = bgmPath;
   if (Number.isFinite(Number(bgmVolume))) rpcParams.bgmVolume = Number(bgmVolume);
   if (intro !== undefined) rpcParams.intro = intro;
@@ -1405,9 +1618,10 @@ async function runVideoKitRenderJob({
   if (body_text !== undefined) rpcParams.body_text = body_text;
   if (footer_text !== undefined) rpcParams.footer_text = footer_text;
 
+  const voiceInfo = resolvedVoice ? `｜人声：${path.basename(resolvedVoice)} (背景音量:${finalBgVol})` : '';
   pushVkLog(
     'info',
-    `🎬 开始压制 ${path.basename(resolvedVideo)}（${segments.length} 条字幕）｜预设匹配：${resolvedPreset.matchedSource}`
+    `🎬 开始压制 ${path.basename(resolvedVideo)}（${segments.length} 条字幕）${voiceInfo}｜预设：${resolvedPreset.matchedSource}`
   );
 
   // 直接调用 VideoKit 本地核心渲染 RPC（最长等待 10 分钟）
@@ -1434,11 +1648,14 @@ async function runVideoKitRenderJob({
     filePath: finalPath,
     filename: finalName,
     matchedSource: resolvedPreset.matchedSource,
-    engine: resp.json.result?.engine || 'auto'
+    engine: resp.json.result?.engine || 'auto',
+    generatedSrtText,
+    subtitleMode
   };
 }
 
-async function scanWatchFoldersOnce(cfg) {
+async function scanWatchFoldersOnce(cfg, options = {}) {
+  const immediate = Boolean(options.immediate);
   if (vkWatchBusy) return { ok: true, skipped: true };
   if (!cfg || !cfg.enabled || !cfg.watchRoot || !fs.existsSync(cfg.watchRoot)) {
     return { ok: false, message: '监控未启用或监控目录不存在' };
@@ -1465,21 +1682,61 @@ async function scanWatchFoldersOnce(cfg) {
         if (Date.now() < retryAt) continue;
 
         const base = vf.replace(/\.[^.]+$/, '');
-        const srtCandidate = path.join(subDir, `${base}.srt`);
-        if (!fs.existsSync(srtCandidate)) {
-          if (!vkMissingSrtNotified.has(fullVideo)) {
-            vkMissingSrtNotified.add(fullVideo);
-            pushVkLog('warn', `⏳ 发现视频 ${presetName}/${vf}，正在等待同名字幕 ${base}.srt...`);
+        const srtCandidate = findCompanionFileInDir(subDir, base, ['.srt']);
+        const audioCandidate = findCompanionFileInDir(subDir, base, VK_AUDIO_EXTS);
+        const txtCandidate = findCompanionFileInDir(subDir, base, ['.txt']);
+
+        // 既无 .srt、也无音频、也无文案：等待配套素材同步到位
+        if (!srtCandidate && !audioCandidate && !txtCandidate) {
+          if (!vkMissingNotified.has(fullVideo)) {
+            vkMissingNotified.add(fullVideo);
+            pushVkLog('warn', `⏳ 发现视频 ${presetName}/${vf}，等待同名 .srt 或 音频+文案(.mp3/.wav + .txt)...`);
           }
           continue;
         }
-        vkMissingSrtNotified.delete(fullVideo);
+
+        // 防 Google Drive 同步竞争：
+        // - 已有 .srt 或 已有 (音频 + 文案)：立即视为齐全
+        // - 仅有 (视频 + 音频) 无文案：等 15 秒确认 .txt 是否正在同步，超 15 秒则按盲转执行
+        // - 仅有 (视频 + 文案) 无音频：等 12 秒确认 .mp3 是否正在同步，超 12 秒则按视频原声对齐执行
+        const isCompleteSet = Boolean(srtCandidate || (audioCandidate && txtCandidate));
+        if (!isCompleteSet && !immediate) {
+          const graceMs = audioCandidate ? 15000 : 12000;
+          const firstSeen = vkGraceFirstSeen.get(fullVideo);
+          if (!firstSeen) {
+            vkGraceFirstSeen.set(fullVideo, Date.now());
+            const tip = audioCandidate
+              ? `⏳ 发现 ${presetName}/${vf} + ${path.basename(audioCandidate)}，等待 15 秒确认是否有同名 .txt 文案（无文案将自动语音识别）...`
+              : `⏳ 发现 ${presetName}/${vf} + ${path.basename(txtCandidate)}，等待 12 秒确认是否有独立人声音频（无音频将用视频原声对齐）...`;
+            pushVkLog('info', tip);
+            continue;
+          }
+          if (Date.now() - firstSeen < graceMs) {
+            continue;
+          }
+        }
+
+        // 文件落盘稳定性检查（防 Google Drive 下载一半就开始压制）
+        if (!immediate) {
+          const checkList = [fullVideo, srtCandidate, audioCandidate, txtCandidate].filter(Boolean);
+          const allStable = checkList.every((fp) => isFileStableOnDisk(fp));
+          if (!allStable) {
+            continue;
+          }
+        }
+
+        vkMissingNotified.delete(fullVideo);
+        vkGraceFirstSeen.delete(fullVideo);
         vkProcessedFiles.add(fullVideo);
         try {
           const res = await runVideoKitRenderJob({
             port: cfg.port || 5080,
             videoPath: fullVideo,
-            srtPath: srtCandidate,
+            audioPath: audioCandidate || '',
+            srtPath: srtCandidate || '',
+            txtPath: txtCandidate || '',
+            alignLanguage: cfg.alignLanguage || 'auto',
+            voiceBgVolume: Number.isFinite(Number(cfg.voiceBgVolume)) ? Number(cfg.voiceBgVolume) : 0,
             preset: presetName,
             outputDir: cfg.outputDir || path.join(cfg.watchRoot, '_成品输出'),
             outputName: `${base}_${presetName}.mp4`,
@@ -1492,9 +1749,24 @@ async function scanWatchFoldersOnce(cfg) {
             const doneDir = path.join(subDir, '_已处理');
             fs.mkdirSync(doneDir, { recursive: true });
             try { fs.renameSync(fullVideo, path.join(doneDir, vf)); } catch (_) {}
-            try { fs.renameSync(srtCandidate, path.join(doneDir, `${base}.srt`)); } catch (_) {}
+            if (srtCandidate) {
+              try { fs.renameSync(srtCandidate, path.join(doneDir, path.basename(srtCandidate))); } catch (_) {}
+            }
+            if (audioCandidate) {
+              try { fs.renameSync(audioCandidate, path.join(doneDir, path.basename(audioCandidate))); } catch (_) {}
+            }
+            if (txtCandidate) {
+              try { fs.renameSync(txtCandidate, path.join(doneDir, path.basename(txtCandidate))); } catch (_) {}
+            }
+            // 如果是自动对齐生成的字幕，在 _已处理 中留存一份 .srt 方便复查或复用
+            if (res.generatedSrtText) {
+              try {
+                fs.writeFileSync(path.join(doneDir, `${base}_自动对齐.srt`), res.generatedSrtText, 'utf-8');
+              } catch (_) {}
+            }
             vkProcessedFiles.delete(fullVideo);
             vkFailedCooldown.delete(fullVideo);
+            vkFileStability.delete(fullVideo);
           }
         } catch (err) {
           vkProcessedFiles.delete(fullVideo);
@@ -1640,9 +1912,11 @@ ipcMain.handle('videokit:syncWatchFolders', async (_event, payload = {}) => {
   const outputDir = String(payload.outputDir || '').trim();
   const port = Number(payload.port) || 5080;
   const sourceDir = String(payload.sourceDir || '').trim();
+  const alignLanguage = String(payload.alignLanguage || 'auto').trim();
+  const voiceBgVolume = Number.isFinite(Number(payload.voiceBgVolume)) ? Number(payload.voiceBgVolume) : 0;
   const recipes = Array.isArray(payload.recipes) ? payload.recipes : [];
 
-  vkWatchLastConfig = { enabled, watchRoot, outputDir, port, sourceDir, recipes };
+  vkWatchLastConfig = { enabled, watchRoot, outputDir, port, sourceDir, alignLanguage, voiceBgVolume, recipes };
 
   if (!enabled || !watchRoot || !fs.existsSync(watchRoot)) {
     if (enabled && watchRoot && !fs.existsSync(watchRoot)) {
@@ -1651,11 +1925,10 @@ ipcMain.handle('videokit:syncWatchFolders', async (_event, payload = {}) => {
     return { ok: true, active: false };
   }
 
-  pushVkLog('info', `👀 后台监控已启用：${watchRoot}（每 6 秒巡检一次）`);
-  // 保存后立即执行一次扫描，不用干等
+  pushVkLog('info', `👀 后台监控已启用：${watchRoot}（支持 .srt 直接压制 & 人声+文案自动对齐，每 6 秒巡检）`);
   setTimeout(() => {
     scanWatchFoldersOnce(vkWatchLastConfig);
-  }, 300);
+  }, 500);
 
   vkWatchTimer = setInterval(() => {
     scanWatchFoldersOnce(vkWatchLastConfig);
@@ -1671,11 +1944,15 @@ ipcMain.handle('videokit:scanWatchNow', async (_event, payload = {}) => {
     outputDir: String(payload.outputDir || vkWatchLastConfig?.outputDir || '').trim(),
     port: Number(payload.port || vkWatchLastConfig?.port) || 5080,
     sourceDir: String(payload.sourceDir || vkWatchLastConfig?.sourceDir || '').trim(),
+    alignLanguage: String(payload.alignLanguage || vkWatchLastConfig?.alignLanguage || 'auto').trim(),
+    voiceBgVolume: Number.isFinite(Number(payload.voiceBgVolume))
+      ? Number(payload.voiceBgVolume)
+      : (Number.isFinite(Number(vkWatchLastConfig?.voiceBgVolume)) ? Number(vkWatchLastConfig.voiceBgVolume) : 0),
     recipes: Array.isArray(payload.recipes) ? payload.recipes : (vkWatchLastConfig?.recipes || [])
   };
   vkFailedCooldown.clear();
-  pushVkLog('info', `🔍 手动触发扫描：${cfg.watchRoot || '未选择目录'}`);
-  return await scanWatchFoldersOnce(cfg);
+  pushVkLog('info', `🔍 手动立即扫描：${cfg.watchRoot || '未选择目录'}`);
+  return await scanWatchFoldersOnce(cfg, { immediate: true });
 });
 
 app.on('before-quit', () => {
