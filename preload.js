@@ -28,6 +28,13 @@ contextBridge.exposeInMainWorld('deskAPI', {
   vkStopChrome: () => ipcRenderer.invoke('videokit:stopChrome'),
   vkChromeStatus: (payload) => ipcRenderer.invoke('videokit:chromeStatus', payload),
   vkOpenChromeProfileDir: (payload) => ipcRenderer.invoke('videokit:openChromeProfileDir', payload),
+  flowLaunchChrome: (payload) => ipcRenderer.invoke('flow:launchChrome', payload),
+  flowCheckProfiles: (payload) => ipcRenderer.invoke('flow:checkProfiles', payload),
+  onFocusAccount: (cb) => {
+    const handler = (_e, accountId) => cb(accountId);
+    ipcRenderer.on('system:focusAccount', handler);
+    return () => ipcRenderer.removeListener('system:focusAccount', handler);
+  },
   onVkLog: (cb) => {
     const handler = (_event, entry) => cb(entry);
     ipcRenderer.on('videokit:log', handler);

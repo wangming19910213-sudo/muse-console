@@ -103,6 +103,7 @@
             <button id="openBridgeBtn" type="button" class="btn-ghost" title="ChatGPT 与 Google Flow 自动生成桥接设置">🎨 生图/Flow桥接</button>
             <button id="openVideoKitBtn" type="button" class="btn-ghost" title="VideoKit 本地网页服务器、Muse 参数桥接与监控文件夹自动压制">🎬 VideoKit剪辑</button>
             <button id="openApproverBtn" type="button" class="btn-ghost">🛡️ 审批与跟进</button>
+            <button id="quickToggleApproverBtn" type="button" class="btn-ghost" title="一键暂停或恢复全部自动审批">🛡️ 审批: 开</button>
             <button id="openGlobalCloudBtn" type="button" class="btn-ghost">☁️ 云端与表格库</button>
             <button id="broadcastCloudBtn" type="button" class="btn-ghost" title="将各自绑定的云端/表格链接发给当前组组员 Muse">📨 下发云端</button>
             <button id="openBackupBtn" type="button" class="btn-ghost">💾 备份</button>
@@ -169,6 +170,11 @@
                 <span class="muted">⚡ 快捷预设：</span>
                 <div id="cmdPresetPills" class="cmd-preset-pills"></div>
                 <button id="cmdAddPresetBtn" type="button" class="btn-ghost xs-btn">+ 新增预设</button>
+                <label class="muted" style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:12px;" title="批量下发时每个组员之间的错峰间隔，防止卡顿与漏发">
+                  <span>错峰间隔</span>
+                  <input id="cmdStaggerSecInput" type="number" min="0.5" max="10" step="0.5" value="1.8" style="width:52px;padding:2px 4px;font-size:12px;" />
+                  <span>秒</span>
+                </label>
               </div>
 
               <div class="dispatch-input-row">
@@ -982,6 +988,7 @@
           <div class="mini-card-title">
             <span>🌊 Google Flow 共享账号池（按单号独立冷却 · 限流自动切号）</span>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button id="flowPoolCheckLoginBtn" type="button" class="btn-secondary xs-btn" title="批量检测各槽位真实 Chrome 是否已登录">🔍 检测登录状态</button>
               <button id="openFlowPoolImportBtn" type="button" class="btn-secondary xs-btn">📊 批量导入号池</button>
               <label class="switch-label">
                 <input id="flowUseSharedPoolToggle" type="checkbox" />
@@ -1005,7 +1012,7 @@
             </select>
             <input id="flowPoolNewCooldownInput" type="number" min="0.5" max="168" step="0.5" value="24" style="width: 72px;" title="额度耗尽后的冷却小时数" />
             <span class="muted" style="white-space:nowrap;">小时</span>
-            <input id="flowPoolNewCookieInput" type="text" placeholder="Google Flow Cookie JSON（选填）" style="flex: 1;" />
+            <input id="flowPoolNewCookieInput" type="text" placeholder="独立代理（选填，如 http://127.0.0.1:7890）" style="flex: 1;" />
             <button id="flowPoolAddBtn" type="button" class="btn-secondary">+ 加入号池</button>
           </div>
         </div>

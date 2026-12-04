@@ -892,6 +892,7 @@ ipcMain.handle('system:notify', (_event, payload) => {
     const title = String(payload?.title || 'Velo X 提醒');
     const body = String(payload?.body || '');
     const urgent = Boolean(payload?.urgent);
+    const accountId = String(payload?.accountId || '').trim();
     if (Notification.isSupported()) {
       const n = new Notification({ title, body, silent: false });
       n.on('click', () => {
@@ -899,6 +900,9 @@ ipcMain.handle('system:notify', (_event, payload) => {
           if (mainWindow.isMinimized()) mainWindow.restore();
           mainWindow.show();
           mainWindow.focus();
+          if (accountId) {
+            mainWindow.webContents.send('system:focusAccount', accountId);
+          }
         }
       });
       n.show();
@@ -2435,6 +2439,81 @@ function collectUnpackedChromeExtensions(rawExtDirs = '') {
   }
   return found;
 }
+
+
+// 🌊 Google Flow 独立真实 Chrome 槽位管理（解决 Cookie JSON 风控问题）
+function getFlowChromeProfileDir(slotId) {
+  const safeId = String(slotId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const dir = path.join(app.getPath('userData'), 'flow-profiles', safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+ipcMain.handle('flow:launchChrome', async (_event, payload = {}) => {
+  try {
+    const slotId = String(payload.slotId || '').trim();
+    const slotName = String(payload.slotName || slotId || 'Flow').trim();
+    const flowUrl = String(payload.url || 'https://labs.google/fx/tools/flow').trim();
+    const proxy = String(payload.proxy || '').trim();
+    const chromeBin = detectDedicatedChromeBinary(payload.chromePath || '');
+    if (!chromeBin) {
+      return { ok: false, message: '未检测到本机 Chrome 浏览器，请先安装 Google Chrome' };
+    }
+    const profileDir = getFlowChromeProfileDir(slotId);
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-blink-features=AutomationControlled'
+    ];
+    if (proxy) {
+      args.push(`--proxy-server=${proxy}`);
+    }
+    args.push(flowUrl);
+
+    const child = spawn(chromeBin, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false
+    });
+    child.unref();
+    return {
+      ok: true,
+      profileDir,
+      message: `已打开「${slotName}」独立真实 Chrome${proxy ? `（代理：${proxy}）` : ''}，登录后关闭窗口即可保存登录态`
+    };
+  } catch (err) {
+    return { ok: false, message: `启动 Flow 真实 Chrome 失败：${err.message || err}` };
+  }
+});
+
+ipcMain.handle('flow:checkProfiles', async (_event, payload = {}) => {
+  const slotIds = Array.isArray(payload.slotIds) ? payload.slotIds : [];
+  const statuses = {};
+  for (const rawId of slotIds) {
+    const safeId = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const dir = path.join(app.getPath('userData'), 'flow-profiles', safeId);
+    const cookieFiles = [
+      path.join(dir, 'Default', 'Network', 'Cookies'),
+      path.join(dir, 'Default', 'Cookies')
+    ];
+    let loggedIn = false;
+    let updatedAt = 0;
+    for (const cf of cookieFiles) {
+      try {
+        if (fs.existsSync(cf)) {
+          const st = fs.statSync(cf);
+          if (st.size > 4096) {
+            loggedIn = true;
+            updatedAt = Math.max(updatedAt, st.mtimeMs || 0);
+          }
+        }
+      } catch (_) {}
+    }
+    statuses[rawId] = { loggedIn, updatedAt, profileDir: dir };
+  }
+  return { ok: true, statuses };
+});
 
 ipcMain.handle('videokit:startServer', async (_event, payload = {}) => {
   return await startVideoKitServerInternal(payload.sourceDir, payload.port);

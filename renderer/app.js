@@ -727,10 +727,10 @@ keepAwakeBtn.addEventListener('click', async () => {
   await applyKeepAwakeState(state.settings.keepAwake, false);
 });
 
-function triggerSystemAlert(title, body, urgent = true) {
+function triggerSystemAlert(title, body, urgent = true, accountId = '') {
   if (state?.settings?.soundAlerts === false) return;
   try {
-    window.deskAPI.notifySystem({ title, body, urgent });
+    window.deskAPI.notifySystem({ title, body, urgent, accountId });
   } catch (_) {}
 }
 
@@ -1348,6 +1348,22 @@ function wakeSession(id, url = 'https://muse.ai', isLeader = false) {
     }
   }
 
+  const autoHealWebview = (reasonLabel) => {
+    const now = Date.now();
+    if (entry.lastAutoHealAt && now - entry.lastAutoHealAt < 30000) return;
+    entry.lastAutoHealAt = now;
+    entry.ready = false;
+    const whoName = isLeader ? state.leader.name : (state.accounts.find((a) => a.id === id)?.name || id);
+    showToast(`🔄 检测到 [${whoName}] 页面${reasonLabel}，正在自动刷新恢复...`, 3500);
+    setTimeout(() => {
+      try {
+        if (webviewMap.has(id) && entry.el) entry.el.reload();
+      } catch (_) {}
+    }, 1200);
+  };
+  wv.addEventListener('render-process-gone', () => autoHealWebview('崩溃白屏'));
+  wv.addEventListener('unresponsive', () => autoHealWebview('无响应卡死'));
+
   wv.addEventListener('did-finish-load', () => {
     entry.ready = true;
     entry.lastUsed = Date.now();
@@ -1457,11 +1473,35 @@ async function runAutoApproverInPage(cfg) {
 
     if (allCandidates.length === 0) return { action: 'none' };
 
+    // 严格过滤：排除任务进度条/子智能体卡片（如「继续生成生图」「进行中」「Browser Login Attempted」）
+    const isTaskCardOrDrawer = (el, txt) => {
+      const lowTxt = String(txt || '').trim().toLowerCase();
+      if (!lowTxt || lowTxt.length > 16) return true;
+      if (/继续生成|生成生图|正在生成|进行中|子智能体|已开始|已完成|browser login|checked browser/i.test(lowTxt)) return true;
+      let p = el;
+      for (let i = 0; i < 6 && p; i += 1) {
+        const pt = (p.innerText || '').trim();
+        if (pt.length > 20 && pt.length < 2200) {
+          if (/Browser Login Attempted|Checked Browser Tabs|子智能体\s*0?\d|启动浏览器任务|检查浏览器标签页/i.test(pt)) {
+            return true;
+          }
+        }
+        p = p.parentElement;
+      }
+      return false;
+    };
+
+    const safeCandidates = allCandidates.filter((btn) => {
+      const t = (btn.innerText || btn.textContent || '').trim();
+      return !isTaskCardOrDrawer(btn, t);
+    });
+    if (safeCandidates.length === 0) return { action: 'none' };
+
     // 优先选择位于活跃弹窗 / 对话框 / 悬浮卡片内的按钮，避免误点历史对话里的旧按钮
-    const modalCandidates = allCandidates.filter((btn) =>
+    const modalCandidates = safeCandidates.filter((btn) =>
       Boolean(btn.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-state="open"], .modal'))
     );
-    const pool = modalCandidates.length > 0 ? modalCandidates : allCandidates;
+    const pool = modalCandidates.length > 0 ? modalCandidates : safeCandidates;
     const btn = pool[pool.length - 1];
     const btnTextRaw = (btn.innerText || btn.textContent || '').trim();
 
@@ -1628,7 +1668,14 @@ async function runAutoApproverOnWebview(entry) {
   try {
     const code = `(${runAutoApproverInPage.toString()})(${JSON.stringify(ap)})`;
     const res = await entry.el.executeJavaScript(code, true);
-    if (!res || res.action === 'none' || res.action === 'disabled') return;
+    if (!res || res.action === 'none' || res.action === 'disabled') {
+      if (window.__vkBlockedAlertCounts) {
+        for (const k of Array.from(window.__vkBlockedAlertCounts.keys())) {
+          if (k.startsWith(`${entry.id}:`)) window.__vkBlockedAlertCounts.delete(k);
+        }
+      }
+      return;
+    }
 
     const who =
       entry.id === state.leader.id
@@ -1677,10 +1724,19 @@ async function runAutoApproverOnWebview(entry) {
       showToast(`🛡️ [${who}] 已自动审批通过`);
       bumpDailyStat('approvedCount');
     } else if (res.action === 'blocked') {
-      appendApproverLog(`🚫 [${who}] 拦截：${res.reason}`);
-      showToast(`🚫 [${who}] ${res.reason}`, 3800);
-      bumpDailyStat('blockedCount');
-      triggerSystemAlert(`🚫 安全拦截 [${who}]`, res.reason, true);
+      const alertKey = `${entry.id}:${res.blockType || 'block'}:${res.reason || ''}`;
+      if (!window.__vkBlockedAlertCounts) window.__vkBlockedAlertCounts = new Map();
+      const seenCount = (window.__vkBlockedAlertCounts.get(alertKey) || 0) + 1;
+      window.__vkBlockedAlertCounts.set(alertKey, seenCount);
+
+      if (seenCount <= 3) {
+        appendApproverLog(`🚫 [${who}] 拦截（第 ${seenCount}/3 次提醒）：${res.reason}`);
+        showToast(`🚫 [${who}] ${res.reason}`, 3800);
+        bumpDailyStat('blockedCount');
+        triggerSystemAlert(`🚫 安全拦截 [${who}]`, res.reason, true, entry.id);
+      } else if (seenCount === 4) {
+        appendApproverLog(`🔇 [${who}] 同一拦截已提醒 3 次仍未处理，已自动静默不再弹窗（处理后自动恢复）`);
+      }
 
       if (res.blockType === 'blacklist') {
         const count = (consecutiveBlacklistBlocks.get(entry.id) || 0) + 1;
@@ -2033,6 +2089,22 @@ async function sendReplyInMusePage(replyText) {
     if (bodyText.includes('登录或创建账户') || bodyText.includes('手机号或邮箱')) {
       return { ok: false, needLogin: true, reason: '账号尚未登录' };
     }
+
+    // 若页面被「继续生成生图 / Browser Login Attempted」详情抽屉遮挡，先自动尝试关闭
+    try {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], .modal'));
+      for (const dlg of dialogs) {
+        const dt = (dlg.innerText || '').trim();
+        if (/Browser Login Attempted|Checked Browser Tabs|继续生成生图|子智能体/i.test(dt)) {
+          const closeBtn = dlg.querySelector('button[aria-label*="Close" i], button[aria-label*="关闭"], button svg, button');
+          if (closeBtn) {
+            const btnEl = closeBtn.closest('button') || closeBtn;
+            btnEl.click();
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+      }
+    } catch (_) {}
 
     const collectEditable = (root, out = []) => {
       if (!root) return out;
@@ -2690,12 +2762,19 @@ async function dispatchToTargets(targets, text, logEl = null) {
   let failCount = 0;
   const failedList = [];
 
+  const staggerSec = Math.max(0.5, Math.min(10, parseFloat(document.getElementById('cmdStaggerSecInput')?.value) || 1.8));
+  const staggerMs = Math.round(staggerSec * 1000);
+
   for (let i = 0; i < targets.length; i += 1) {
     const acc = targets[i];
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, staggerMs));
     }
-    const res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
+    let res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
+    if (!res.ok && !res.needLogin) {
+      await new Promise((r) => setTimeout(r, 1500));
+      res = await sendDirectReplyToAccount(acc, trimmed, null, null, true);
+    }
     if (res.ok) {
       okCount += 1;
     } else {
@@ -5372,8 +5451,11 @@ function renderBridgePoolList() {
           <option value="其他" ${!['免费号', 'Plus号', 'Team号'].includes(p.category) ? 'selected' : ''}>其他</option>
         </select>
       </div>
-      <div class="pool-item-actions">
-        <button type="button" class="btn-secondary xs-btn pool-open-btn">打开窗口</button>
+      <div class="pool-item-actions" style="flex-wrap:wrap;gap:4px;">
+        <input type="text" class="pool-inline-select pool-proxy-input" placeholder="独立代理(选填)" value="${escapeHtml(p.proxy || '')}" style="width:128px;font-size:11px;" title="该槽位独立代理，如 http://127.0.0.1:7890" />
+        <span class="badge" style="font-size:11px;">${p.chromeLoggedIn ? '🟢 Chrome已登' : '⚪ 未登Chrome'}</span>
+        <button type="button" class="btn-primary xs-btn pool-chrome-btn" title="用本机真实 Chrome 独立目录打开 Flow 登录（防风控）">🌐 打开登录窗</button>
+        <button type="button" class="btn-secondary xs-btn pool-open-btn">内置窗</button>
         ${inCooldown || p.status === 'auth_needed' ? '<button type="button" class="btn-ghost xs-btn pool-reset-btn">恢复可用</button>' : ''}
         <button type="button" class="btn-ghost xs-btn pool-rename-btn">改名</button>
         <button type="button" class="btn-danger xs-btn pool-del-btn">删除</button>
@@ -6513,6 +6595,21 @@ function renderFlowPoolList() {
       }
     });
 
+    row.querySelector('.pool-proxy-input')?.addEventListener('change', async (e) => {
+      p.proxy = String(e.target.value || '').trim();
+      await persist();
+      showToast(`已更新「${p.name}」独立代理`);
+    });
+    row.querySelector('.pool-chrome-btn')?.addEventListener('click', async () => {
+      const flowUrl = (flowUrlInput?.value || state?.flowBridge?.flowUrl || 'https://labs.google/fx/tools/flow').trim();
+      const res = await window.deskAPI.flowLaunchChrome({
+        slotId: p.id,
+        slotName: p.name,
+        url: flowUrl,
+        proxy: p.proxy || ''
+      });
+      showToast(res?.message || (res?.ok ? '已打开真实 Chrome' : '启动失败'), 4500);
+    });
     row.querySelector('.pool-open-btn').addEventListener('click', () => {
       bridgeModal.classList.add('hidden');
       openFlowModalForRunner({
@@ -6555,14 +6652,17 @@ flowPoolAddBtn.addEventListener('click', async () => {
   const name =
     flowPoolNewNameInput.value.trim() ||
     `Flow-${String((state.flowBridge.pool || []).length + 1).padStart(2, '0')}`;
-  const cookieRaw = flowPoolNewCookieInput.value.trim();
+  const extraRaw = flowPoolNewCookieInput.value.trim();
+  const isJsonCookie = extraRaw.startsWith('[') || extraRaw.startsWith('{');
+  const proxyVal = isJsonCookie ? '' : extraRaw;
+  const cookieRaw = isJsonCookie ? extraRaw : '';
   const id = `fp${Date.now()}`;
-  const newAcc = { id, name, category, cooldownHours, status: 'available', cooldownUntil: 0, usedCount: 0 };
+  const newAcc = { id, name, category, cooldownHours, proxy: proxyVal, chromeLoggedIn: false, status: 'available', cooldownUntil: 0, usedCount: 0 };
 
   state.flowBridge.pool = state.flowBridge.pool || [];
   state.flowBridge.pool.push(newAcc);
 
-  let msg = `已添加 Flow 共享号「${name}」（${category} · 冷却 ${cooldownHours}h）`;
+  let msg = `已添加 Flow 槽位「${name}」（${category} · 冷却 ${cooldownHours}h${proxyVal ? ` · 代理 ${proxyVal}` : ''}），请点「🌐 打开登录窗」完成首次登录`;
   if (cookieRaw) {
     const res = await window.deskAPI.importCookiesJson({
       partitionName: getFlowPoolPartition(id),
@@ -8040,4 +8140,64 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
       });
     }
   }, 3000);
+})();
+
+
+// ===== v6 增强：顶部审批一键暂停 + 点击通知直达组员 + Flow 登录态一键巡检 =====
+(function initV6Enhancements() {
+  const quickApproverBtn = document.getElementById('quickToggleApproverBtn');
+  const syncQuickApproverBtn = () => {
+    if (!quickApproverBtn) return;
+    const enabled = Boolean(state?.approver?.enabled);
+    quickApproverBtn.textContent = enabled ? '🛡️ 审批: 开' : '⏸️ 审批: 已暂停';
+    quickApproverBtn.style.opacity = enabled ? '1' : '0.72';
+  };
+  if (quickApproverBtn) {
+    quickApproverBtn.addEventListener('click', async () => {
+      if (!state.approver) state.approver = {};
+      state.approver.enabled = !state.approver.enabled;
+      await persist();
+      syncQuickApproverBtn();
+      showToast(state.approver.enabled ? '🛡️ 已恢复全部自动审批' : '⏸️ 已暂停全部自动审批（人工接管模式）');
+    });
+    setTimeout(syncQuickApproverBtn, 600);
+    setInterval(syncQuickApproverBtn, 3000);
+  }
+
+  const checkFlowBtn = document.getElementById('flowPoolCheckLoginBtn');
+  if (checkFlowBtn && window.deskAPI?.flowCheckProfiles) {
+    checkFlowBtn.addEventListener('click', async () => {
+      const pool = state?.flowBridge?.pool || [];
+      if (pool.length === 0) {
+        showToast('号池为空，请先添加 Flow 槽位');
+        return;
+      }
+      const res = await window.deskAPI.flowCheckProfiles({ slotIds: pool.map((p) => p.id) });
+      if (res?.ok && res.statuses) {
+        let logged = 0;
+        pool.forEach((p) => {
+          const st = res.statuses[p.id];
+          p.chromeLoggedIn = Boolean(st?.loggedIn);
+          if (p.chromeLoggedIn) logged += 1;
+        });
+        await persist();
+        renderFlowPoolList();
+        showToast(`🔍 巡检完成：${logged}/${pool.length} 个 Flow 槽位已在真实 Chrome 完成登录`, 4000);
+      }
+    });
+  }
+
+  if (window.deskAPI?.onFocusAccount) {
+    window.deskAPI.onFocusAccount((accountId) => {
+      if (!accountId) return;
+      if (state?.leader && accountId === state.leader.id) {
+        if (typeof switchToLeaderView === 'function') switchToLeaderView();
+        return;
+      }
+      const acc = (state?.accounts || []).find((a) => a.id === accountId);
+      if (acc && typeof selectAccount === 'function') {
+        selectAccount(acc.id);
+      }
+    });
+  }
 })();
