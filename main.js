@@ -990,7 +990,7 @@ ipcMain.handle('system:clearWebCache', async (_event, partitions) => {
 
 
 /* ================= VideoKit 本地网页服务器桥接（方案 1 + 2 + 3 · v0.15.8 人声文案全自动对齐版） ================= */
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const httpMod = require('http');
 
 let vkServerProc = null;
@@ -1263,90 +1263,399 @@ function findFileInDirs(fileNameOrPath, searchDirs = [], maxDepth = 3) {
   return '';
 }
 
-async function loadVideoKitCustomPresets(port, sourceDir = '') {
-  const customMap = new Map();
-  const registerItem = (name, obj, sourceLabel) => {
-    const cleanName = String(name || obj?.name || obj?.label || obj?.title || '').trim();
-    if (!cleanName || !obj || typeof obj !== 'object') return;
-    customMap.set(cleanName.toLowerCase(), {
-      name: cleanName,
-      presetId: obj.preset || obj.presetId || obj.basePreset || obj.id || '',
-      style: obj.style || obj.subtitle || obj.config || obj,
-      source: sourceLabel
-    });
+
+function getBundledRuntimeCandidateRoots() {
+  const roots = [];
+  const pushRoot = (p) => {
+    if (!p) return;
+    const norm = path.resolve(p);
+    if (!roots.includes(norm)) roots.push(norm);
+  };
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    pushRoot(process.env.PORTABLE_EXECUTABLE_DIR);
+  }
+  try {
+    const exeDir = path.dirname(app.getPath('exe'));
+    pushRoot(exeDir);
+    if (process.platform === 'darwin') {
+      // Velo X.app/Contents/MacOS/Velo X -> folder containing Velo X.app
+      const appParent = path.resolve(exeDir, '..', '..', '..');
+      pushRoot(appParent);
+    }
+  } catch (_) {}
+  if (process.resourcesPath) {
+    pushRoot(process.resourcesPath);
+  }
+  try {
+    const appPath = app.getAppPath();
+    pushRoot(appPath);
+    pushRoot(path.dirname(appPath));
+  } catch (_) {}
+  return roots;
+}
+
+function detectBundledVkRuntime() {
+  const isWin = process.platform === 'win32';
+  const nodeExe = isWin ? 'node.exe' : 'node';
+  const ffmpegExe = isWin ? 'ffmpeg.exe' : 'ffmpeg';
+
+  const result = {
+    detected: false,
+    runtimeDir: '',
+    sourceDir: '',
+    nodeBin: '',
+    ffmpegDir: '',
+    presetsDirs: [],
+    overlayAssetDirs: []
   };
 
-  const inspectJsonPayload = (rawObj, sourceLabel) => {
+  const roots = getBundledRuntimeCandidateRoots();
+  for (const root of roots) {
+    const rtDir = path.join(root, 'runtime');
+    const searchBases = fs.existsSync(rtDir) ? [rtDir, root] : [root];
+
+    for (const base of searchBases) {
+      if (!result.sourceDir) {
+        const vkCandidates = [
+          path.join(base, 'VideoKit-Web'),
+          path.join(base, 'VideoKit-4.7.10'),
+          path.join(base, 'videokit'),
+          path.join(base, 'VideoKit')
+        ];
+        for (const cand of vkCandidates) {
+          if (fs.existsSync(path.join(cand, 'bin', 'videokit-web-server.cjs'))) {
+            result.sourceDir = cand;
+            if (!result.runtimeDir) result.runtimeDir = fs.existsSync(rtDir) ? rtDir : base;
+            break;
+          }
+        }
+      }
+
+      if (!result.nodeBin) {
+        const nodeCandidates = [
+          path.join(base, 'bin', nodeExe),
+          path.join(base, 'node', nodeExe),
+          path.join(base, 'node', 'bin', nodeExe)
+        ];
+        for (const cand of nodeCandidates) {
+          if (fs.existsSync(cand)) {
+            result.nodeBin = cand;
+            if (!result.runtimeDir) result.runtimeDir = fs.existsSync(rtDir) ? rtDir : base;
+            break;
+          }
+        }
+      }
+
+      if (!result.ffmpegDir) {
+        const ffCandidates = [
+          path.join(base, 'bin'),
+          path.join(base, 'ffmpeg', 'bin'),
+          path.join(base, 'ffmpeg')
+        ];
+        for (const cand of ffCandidates) {
+          if (fs.existsSync(path.join(cand, ffmpegExe))) {
+            result.ffmpegDir = cand;
+            if (!result.runtimeDir) result.runtimeDir = fs.existsSync(rtDir) ? rtDir : base;
+            break;
+          }
+        }
+      }
+
+      const presetCandidates = [
+        path.join(base, 'presets'),
+        path.join(base, 'videokit-presets'),
+        path.join(base, 'VideoKit-Web', 'videokit-presets'),
+        path.join(base, 'VideoKit-4.7.10', 'videokit-presets')
+      ];
+      for (const pDir of presetCandidates) {
+        if (fs.existsSync(pDir) && !result.presetsDirs.includes(pDir)) {
+          result.presetsDirs.push(pDir);
+        }
+        const assetSub = path.join(pDir, 'saved-overlay-assets');
+        if (fs.existsSync(assetSub) && !result.overlayAssetDirs.includes(assetSub)) {
+          result.overlayAssetDirs.push(assetSub);
+        }
+      }
+      const directAssets = path.join(base, 'saved-overlay-assets');
+      if (fs.existsSync(directAssets) && !result.overlayAssetDirs.includes(directAssets)) {
+        result.overlayAssetDirs.push(directAssets);
+      }
+    }
+  }
+
+  result.detected = Boolean(result.sourceDir || result.nodeBin || result.ffmpegDir);
+  return result;
+}
+
+function killProcessTreeSync(pid) {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch (_) {}
+}
+
+function killListenerOnPortSync(port) {
+  const p = Number(port) || 5080;
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true });
+      const pids = new Set();
+      for (const line of out.split(/\r?\n/)) {
+        if (!line.includes(`:${p}`) || !/LISTENING/i.test(line)) continue;
+        const parts = line.trim().split(/\s+/);
+        const pid = parts[parts.length - 1];
+        if (pid && /^\d+$/.test(pid) && Number(pid) > 0 && Number(pid) !== process.pid) {
+          pids.add(pid);
+        }
+      }
+      for (const pid of pids) {
+        try {
+          execFileSync('taskkill', ['/F', '/T', '/PID', pid], { stdio: 'ignore', windowsHide: true });
+        } catch (_) {}
+      }
+      return pids.size > 0;
+    } else {
+      const out = execFileSync('lsof', ['-ti', `tcp:${p}`], { encoding: 'utf8' });
+      const pids = out.split(/\r?\n/).map((s) => s.trim()).filter((s) => /^\d+$/.test(s) && Number(s) !== process.pid);
+      for (const pid of pids) {
+        try { process.kill(Number(pid), 'SIGKILL'); } catch (_) {}
+      }
+      return pids.length > 0;
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+function remapCrossPlatformOverlayLayers(layers, extraAssetDirs = []) {
+  if (!Array.isArray(layers) || layers.length === 0) return layers;
+  const assetDirs = [];
+  const pushDir = (d) => {
+    if (!d) return;
+    try {
+      const norm = path.resolve(d);
+      if (fs.existsSync(norm) && fs.statSync(norm).isDirectory() && !assetDirs.includes(norm)) {
+        assetDirs.push(norm);
+      }
+    } catch (_) {}
+  };
+  for (const d of extraAssetDirs) pushDir(d);
+  const home = os.homedir();
+  if (process.platform === 'darwin') {
+    pushDir(path.join(home, 'Library', 'Application Support', 'videokit', 'videokit-presets', 'saved-overlay-assets'));
+    pushDir(path.join(home, 'Library', 'Application Support', 'VideoKit', 'videokit-presets', 'saved-overlay-assets'));
+  } else if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    pushDir(path.join(appData, 'videokit', 'videokit-presets', 'saved-overlay-assets'));
+    pushDir(path.join(appData, 'VideoKit', 'videokit-presets', 'saved-overlay-assets'));
+  }
+  if (assetDirs.length === 0) return layers;
+
+  const findAssetFile = (rawPath) => {
+    const baseName = String(rawPath || '').split(/[\\/]/).pop();
+    if (!baseName) return '';
+    for (const dir of assetDirs) {
+      const cand = path.join(dir, baseName);
+      if (fs.existsSync(cand)) return cand;
+    }
+    return '';
+  };
+
+  const pathLikeKeys = new Set(['src', 'path', 'filePath', 'mediaPath', 'assetPath', 'videoPath', 'imagePath', 'localPath']);
+  const walk = (node) => {
+    if (Array.isArray(node)) return node.map(walk);
+    if (!node || typeof node !== 'object') return node;
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === 'string' && pathLikeKeys.has(k) && v.trim() && !/^https?:|^data:/i.test(v.trim())) {
+        const raw = v.trim();
+        if (!fs.existsSync(raw) && (/^\/Users\/|^[A-Za-z]:\\|saved-overlay-assets/i.test(raw))) {
+          const mapped = findAssetFile(raw);
+          out[k] = mapped || raw;
+          continue;
+        }
+      }
+      out[k] = (v && typeof v === 'object') ? walk(v) : v;
+    }
+    return out;
+  };
+  return walk(layers);
+}
+
+function isValidBuiltinVkPresetId(id) {
+  return /^(se|sub|sc|ov)-[a-z0-9_-]+$/i.test(String(id || '').trim());
+}
+
+function stripPresetMetaFields(obj) {
+  const clean = { ...(obj || {}) };
+  for (const k of ['name', 'label', 'title', 'displayName', 'cnName', 'id', 'createdAt', 'updatedAt', 'meta', 'tags', 'category', 'layers', 'overlays', 'mediaStorage', 'packagedMediaCount', 'en_thumb_migrated_v3']) {
+    delete clean[k];
+  }
+  return clean;
+}
+
+function extractLayersFromPayload(obj) {
+  if (!obj || typeof obj !== 'object') return [];
+  if (Array.isArray(obj.layers) && obj.layers.length > 0) return obj.layers;
+  if (Array.isArray(obj.overlays) && obj.overlays.length > 0) return obj.overlays;
+  // Support exported single-key wrapper: { "白杨粒子光线": { layers: [...] } }
+  const vals = Object.values(obj);
+  if (vals.length === 1 && vals[0] && typeof vals[0] === 'object') {
+    if (Array.isArray(vals[0].layers) && vals[0].layers.length > 0) return vals[0].layers;
+    if (Array.isArray(vals[0].overlays) && vals[0].overlays.length > 0) return vals[0].overlays;
+  }
+  return [];
+}
+
+async function loadVideoKitCustomPresets(port, sourceDir = '') {
+  const customMap = new Map();
+
+  const registerItem = (name, obj, sourceLabel, forcedKind = '') => {
+    const cleanName = String(name || obj?.name || obj?.label || obj?.title || '').trim();
+    if (!cleanName || !obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+
+    const layers = Array.isArray(obj.layers)
+      ? obj.layers
+      : (Array.isArray(obj.overlays) ? obj.overlays : []);
+    const kind = forcedKind || (layers.length > 0 ? 'overlay_group' : 'subtitle');
+
+    const rawBaseId = String(obj.preset || obj.presetId || obj.basePreset || '').trim();
+    const validBaseId = isValidBuiltinVkPresetId(rawBaseId) ? rawBaseId : '';
+    const styleObj = kind === 'overlay_group'
+      ? {}
+      : stripPresetMetaFields(obj.style || obj.subtitle || obj.config || obj);
+
+    const record = {
+      name: cleanName,
+      kind,
+      presetId: kind === 'overlay_group' ? '' : validBaseId,
+      style: styleObj,
+      layers: kind === 'overlay_group' ? remapCrossPlatformOverlayLayers(layers, detectBundledVkRuntime().overlayAssetDirs) : [],
+      source: sourceLabel
+    };
+
+    customMap.set(cleanName.toLowerCase(), record);
+    // Also index without trailing "(N层)" suffix if present
+    const strippedLayerSuffix = cleanName.replace(/\s*[（(]\s*\d+\s*层\s*[）)]\s*$/, '').trim();
+    if (strippedLayerSuffix && strippedLayerSuffix.toLowerCase() !== cleanName.toLowerCase()) {
+      if (!customMap.has(strippedLayerSuffix.toLowerCase())) {
+        customMap.set(strippedLayerSuffix.toLowerCase(), record);
+      }
+    }
+  };
+
+  const inspectJsonPayload = (rawInput, sourceLabel, forcedKind = '') => {
+    let rawObj = rawInput;
+    if (typeof rawObj === 'string') {
+      const t = rawObj.trim();
+      if (!t || t === '{}' || t === '[]') return;
+      try { rawObj = JSON.parse(t); } catch (_) { return; }
+    }
     if (!rawObj) return;
     if (Array.isArray(rawObj)) {
       for (const item of rawObj) {
         if (item && typeof item === 'object') {
-          registerItem(item.name || item.label || item.title || item.id, item, sourceLabel);
+          registerItem(item.name || item.label || item.title || item.id, item, sourceLabel, forcedKind);
         }
       }
       return;
     }
     if (typeof rawObj === 'object') {
-      if (Array.isArray(rawObj.presets)) inspectJsonPayload(rawObj.presets, sourceLabel);
-      if (Array.isArray(rawObj.items)) inspectJsonPayload(rawObj.items, sourceLabel);
+      // Handle local-storage-presets.json container keys (values may be JSON strings or objects)
+      const knownStorageBuckets = [
+        { key: 'reels_subtitle_presets', kind: 'subtitle', label: 'VideoKit自建T字幕' },
+        { key: 'reels_overlay_group_presets', kind: 'overlay_group', label: 'VideoKit自建覆层组' },
+        { key: 'reels_decor_presets', kind: 'decor', label: 'VideoKit自建装饰' }
+      ];
+      let matchedContainer = false;
+      for (const b of knownStorageBuckets) {
+        if (Object.prototype.hasOwnProperty.call(rawObj, b.key) && rawObj[b.key]) {
+          matchedContainer = true;
+          inspectJsonPayload(rawObj[b.key], b.label, b.kind);
+        }
+      }
+      if (matchedContainer) return;
+
+      if (Array.isArray(rawObj.presets)) inspectJsonPayload(rawObj.presets, sourceLabel, forcedKind);
+      if (Array.isArray(rawObj.items)) inspectJsonPayload(rawObj.items, sourceLabel, forcedKind);
       for (const [k, v] of Object.entries(rawObj)) {
         if (v && typeof v === 'object' && !Array.isArray(v)) {
-          registerItem(v.name || v.label || k, v, sourceLabel);
+          registerItem(v.name || v.label || k, v, sourceLabel, forcedKind);
         }
       }
     }
   };
 
+  // 1) Read via VideoKit local web-bridge RPC
   const candidateKeys = [
-    'reels_custom_presets',
-    'custom_presets',
-    'subtitle_presets',
-    'user_presets',
-    'presets',
-    'saved_presets',
-    'reels_presets',
-    'reels_subtitle_presets',
-    'my_presets'
+    { key: 'reels_subtitle_presets', kind: 'subtitle', label: 'VideoKit自建T字幕' },
+    { key: 'reels_overlay_group_presets', kind: 'overlay_group', label: 'VideoKit自建覆层组' },
+    { key: 'reels_decor_presets', kind: 'decor', label: 'VideoKit自建装饰' },
+    { key: 'reels_custom_presets', kind: '', label: 'VideoKit持久化(reels_custom_presets)' },
+    { key: 'custom_presets', kind: '', label: 'VideoKit持久化(custom_presets)' },
+    { key: 'subtitle_presets', kind: 'subtitle', label: 'VideoKit持久化(subtitle_presets)' },
+    { key: 'user_presets', kind: '', label: 'VideoKit持久化(user_presets)' }
   ];
-  for (const key of candidateKeys) {
+  for (const item of candidateKeys) {
     try {
       const res = await vkHttpRequest(port, '/api/web-bridge/rpc', 'POST', {
         method: 'readPersistentPreset',
-        params: { key }
+        params: { key: item.key }
       }, 3000);
       if (res.status === 200 && res.json?.ok && typeof res.json.result === 'string' && res.json.result.trim() && res.json.result.trim() !== '{}') {
-        const parsed = JSON.parse(res.json.result);
-        inspectJsonPayload(parsed, `VideoKit持久化(${key})`);
+        inspectJsonPayload(res.json.result, item.label, item.kind);
       }
     } catch (_) {}
   }
 
-  const candidateDirs = [];
-  if (sourceDir) {
-    candidateDirs.push(path.join(sourceDir, 'presets'), path.join(sourceDir, 'userData', 'presets'));
+  // 2) Scan real VideoKit local preset directories (including bundled runtime presets + videokit-presets/local-storage-presets.json)
+  const runtimeInfo = detectBundledVkRuntime();
+  const effectiveSourceDir = (sourceDir && fs.existsSync(sourceDir)) ? sourceDir : runtimeInfo.sourceDir;
+  const candidateDirs = [...(runtimeInfo.presetsDirs || [])];
+  if (effectiveSourceDir) {
+    candidateDirs.push(
+      path.join(effectiveSourceDir, 'videokit-presets'),
+      path.join(effectiveSourceDir, 'userData', 'videokit-presets'),
+      path.join(effectiveSourceDir, 'presets'),
+      path.join(effectiveSourceDir, 'userData', 'presets')
+    );
   }
   const home = os.homedir();
   if (process.platform === 'darwin') {
     candidateDirs.push(
-      path.join(home, 'Library', 'Application Support', 'VideoKit', 'presets'),
+      path.join(home, 'Library', 'Application Support', 'videokit', 'videokit-presets'),
+      path.join(home, 'Library', 'Application Support', 'VideoKit', 'videokit-presets'),
       path.join(home, 'Library', 'Application Support', 'videokit', 'presets'),
+      path.join(home, 'Library', 'Application Support', 'VideoKit', 'presets'),
+      path.join(home, '.videokit', 'videokit-presets'),
       path.join(home, '.videokit', 'presets')
     );
   } else if (process.platform === 'win32') {
     const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
     candidateDirs.push(
-      path.join(appData, 'VideoKit', 'presets'),
+      path.join(appData, 'videokit', 'videokit-presets'),
+      path.join(appData, 'VideoKit', 'videokit-presets'),
       path.join(appData, 'videokit', 'presets'),
+      path.join(appData, 'VideoKit', 'presets'),
+      path.join(home, '.videokit', 'videokit-presets'),
       path.join(home, '.videokit', 'presets')
     );
   }
+  const visitedDirs = new Set();
   for (const dir of candidateDirs) {
+    const norm = path.resolve(dir);
+    if (visitedDirs.has(norm)) continue;
+    visitedDirs.add(norm);
     try {
-      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
-      for (const f of fs.readdirSync(dir)) {
+      if (!fs.existsSync(norm) || !fs.statSync(norm).isDirectory()) continue;
+      for (const f of fs.readdirSync(norm)) {
         if (!f.endsWith('.json')) continue;
         try {
-          const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'));
+          const parsed = JSON.parse(fs.readFileSync(path.join(norm, f), 'utf-8'));
           const base = f.replace(/\.json$/i, '');
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.fontSize || parsed.fontFamily || parsed.color || parsed.style || parsed.subtitle)) {
             registerItem(parsed.name || base, parsed, `本地预设文件(${f})`);
@@ -1361,49 +1670,66 @@ async function loadVideoKitCustomPresets(port, sourceDir = '') {
   return customMap;
 }
 
-async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDir = '') {
+async function resolveSingleVideoKitPreset(port, rawPresetName, recipes = [], sourceDir = '', cachedCustomMap = null, cachedBuiltinJson = null) {
   const wanted = String(rawPresetName || '').trim();
   const wantedLower = wanted.toLowerCase();
+  const wantedNoLayerSuffix = wanted.replace(/\s*[（(]\s*\d+\s*层\s*[）)]\s*$/, '').trim().toLowerCase();
 
   // 优先级 1：指挥台内置「字幕配方库」
   if (wanted && Array.isArray(recipes)) {
-    const hit = recipes.find((r) => String(r?.name || '').trim().toLowerCase() === wantedLower);
+    const hit = recipes.find((r) => {
+      const rn = String(r?.name || '').trim().toLowerCase();
+      return rn === wantedLower || (wantedNoLayerSuffix && rn === wantedNoLayerSuffix);
+    });
     if (hit) {
-      let recipeStyle = {};
+      let parsedStyleObj = {};
       if (hit.style && typeof hit.style === 'object') {
-        recipeStyle = { ...hit.style };
+        parsedStyleObj = { ...hit.style };
       } else if (typeof hit.styleJson === 'string' && hit.styleJson.trim()) {
         try {
-          recipeStyle = JSON.parse(hit.styleJson);
+          parsedStyleObj = JSON.parse(hit.styleJson);
         } catch (_) {}
       }
+      const extractedLayers = extractLayersFromPayload(parsedStyleObj);
       const baseId = String(hit.basePreset || '').trim();
+      const validBase = isValidBuiltinVkPresetId(baseId) ? baseId : '';
       return {
-        presetId: baseId && !baseId.startsWith('sc-') && !baseId.startsWith('ov-') ? baseId : undefined,
-        scrollPresetId: baseId.startsWith('sc-') ? baseId : undefined,
-        overlayPresetId: baseId.startsWith('ov-') ? baseId : undefined,
-        style: recipeStyle,
-        matchedSource: `指挥台配方「${hit.name}」${baseId ? ` (底层:${baseId})` : ''}`
+        matched: true,
+        presetId: validBase && !validBase.startsWith('sc-') && !validBase.startsWith('ov-') ? validBase : undefined,
+        scrollPresetId: validBase.startsWith('sc-') ? validBase : undefined,
+        overlayPresetId: validBase.startsWith('ov-') ? validBase : undefined,
+        style: extractedLayers.length > 0 ? {} : stripPresetMetaFields(parsedStyleObj),
+        overlays: extractedLayers,
+        matchedSource: `指挥台配方「${hit.name}」${validBase ? ` (底层:${validBase})` : ''}${extractedLayers.length > 0 ? ` [覆层:${extractedLayers.length}层]` : ''}`
       };
     }
   }
 
-  // 优先级 2：VideoKit 本地持久化自定义预设
+  // 优先级 2：VideoKit 本地持久化自定义预设（自动识别 T字幕 + 覆层组）
   if (wanted) {
     try {
-      const customMap = await loadVideoKitCustomPresets(port, sourceDir);
-      const hitCustom = customMap.get(wantedLower);
+      const customMap = cachedCustomMap || await loadVideoKitCustomPresets(port, sourceDir);
+      const hitCustom = customMap.get(wantedLower) || (wantedNoLayerSuffix ? customMap.get(wantedNoLayerSuffix) : null);
       if (hitCustom) {
-        const cleanStyle = { ...(hitCustom.style || {}) };
-        delete cleanStyle.name;
-        delete cleanStyle.label;
-        delete cleanStyle.id;
-        const baseId = String(hitCustom.presetId || '').trim();
+        if (hitCustom.kind === 'overlay_group' || (Array.isArray(hitCustom.layers) && hitCustom.layers.length > 0)) {
+          return {
+            matched: true,
+            presetId: undefined,
+            scrollPresetId: undefined,
+            overlayPresetId: undefined,
+            style: {},
+            overlays: hitCustom.layers || [],
+            matchedSource: `${hitCustom.source}「${hitCustom.name}」(${(hitCustom.layers || []).length}层)`
+          };
+        }
+        const baseId = isValidBuiltinVkPresetId(hitCustom.presetId) ? hitCustom.presetId : '';
         return {
-          presetId: baseId && baseId !== wanted && !baseId.startsWith('sc-') && !baseId.startsWith('ov-') ? baseId : undefined,
+          matched: true,
+          presetId: baseId && !baseId.startsWith('sc-') && !baseId.startsWith('ov-') ? baseId : undefined,
           scrollPresetId: baseId.startsWith('sc-') ? baseId : undefined,
           overlayPresetId: baseId.startsWith('ov-') ? baseId : undefined,
-          style: cleanStyle,
+          style: stripPresetMetaFields(hitCustom.style || {}),
+          overlays: [],
           matchedSource: `${hitCustom.source}「${hitCustom.name}」`
         };
       }
@@ -1413,21 +1739,27 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
   // 优先级 3：VideoKit 内置预设（支持 se-01 / sub-01 / sc-01 或中文显示名自动映射）
   if (wanted) {
     try {
-      const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
-      if (res.status === 200 && res.json) {
+      let builtinJson = cachedBuiltinJson;
+      if (!builtinJson) {
+        const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
+        if (res.status === 200 && res.json) builtinJson = res.json;
+      }
+      if (builtinJson) {
         const buckets = [
-          { map: res.json.subtitle_presets || {}, kind: 'subtitle' },
-          { map: res.json.scroll_presets || {}, kind: 'scroll' },
-          { map: res.json.overlay_presets || {}, kind: 'overlay' }
+          { map: builtinJson.subtitle_presets || {}, kind: 'subtitle' },
+          { map: builtinJson.scroll_presets || {}, kind: 'scroll' },
+          { map: builtinJson.overlay_presets || {}, kind: 'overlay' }
         ];
         for (const b of buckets) {
           for (const [id, meta] of Object.entries(b.map)) {
             if (id.toLowerCase() === wantedLower) {
               return {
+                matched: true,
                 presetId: b.kind === 'subtitle' ? id : undefined,
                 scrollPresetId: b.kind === 'scroll' ? id : undefined,
                 overlayPresetId: b.kind === 'overlay' ? id : undefined,
                 style: {},
+                overlays: [],
                 matchedSource: `内置编号 ${id}${meta?.name ? ` (${meta.name})` : ''}`
               };
             }
@@ -1440,10 +1772,12 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
               .map((s) => String(s).trim().toLowerCase());
             if (labels.includes(wantedLower)) {
               return {
+                matched: true,
                 presetId: b.kind === 'subtitle' ? id : undefined,
                 scrollPresetId: b.kind === 'scroll' ? id : undefined,
                 overlayPresetId: b.kind === 'overlay' ? id : undefined,
                 style: {},
+                overlays: [],
                 matchedSource: `内置中文名自动映射「${wanted}」→ ${id}`
               };
             }
@@ -1455,11 +1789,65 @@ async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDi
 
   const fallbackId = wanted || 'se-01';
   return {
-    presetId: !fallbackId.startsWith('sc-') && !fallbackId.startsWith('ov-') ? fallbackId : undefined,
+    matched: false,
+    presetId: isValidBuiltinVkPresetId(fallbackId) && !fallbackId.startsWith('sc-') && !fallbackId.startsWith('ov-') ? fallbackId : undefined,
     scrollPresetId: fallbackId.startsWith('sc-') ? fallbackId : undefined,
     overlayPresetId: fallbackId.startsWith('ov-') ? fallbackId : undefined,
     style: {},
-    matchedSource: wanted ? `直接传参「${wanted}」(未在配方库/内置列表中命中)` : '默认 se-01'
+    overlays: [],
+    matchedSource: wanted ? `未命中「${wanted}」(已安全回退默认样式)` : '默认 se-01'
+  };
+}
+
+async function resolveVideoKitPreset(port, rawPresetName, recipes = [], sourceDir = '') {
+  const wanted = String(rawPresetName || '').trim();
+  const customMap = await loadVideoKitCustomPresets(port, sourceDir).catch(() => new Map());
+  let builtinJson = null;
+  try {
+    const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
+    if (res.status === 200 && res.json) builtinJson = res.json;
+  } catch (_) {}
+
+  // 先尝试整名精确匹配
+  const exact = await resolveSingleVideoKitPreset(port, wanted, recipes, sourceDir, customMap, builtinJson);
+  if (exact.matched || !wanted.includes('+')) {
+    return exact;
+  }
+
+  // 支持 "+" 组合预设：例如文件夹名 "白杨跳动字幕+白杨粒子光线"
+  const parts = wanted.split('+').map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2) return exact;
+
+  const merged = {
+    matched: false,
+    presetId: undefined,
+    scrollPresetId: undefined,
+    overlayPresetId: undefined,
+    style: {},
+    overlays: [],
+    sources: []
+  };
+  for (const part of parts) {
+    const sub = await resolveSingleVideoKitPreset(port, part, recipes, sourceDir, customMap, builtinJson);
+    if (sub.matched) merged.matched = true;
+    if (sub.presetId) merged.presetId = sub.presetId;
+    if (sub.scrollPresetId) merged.scrollPresetId = sub.scrollPresetId;
+    if (sub.overlayPresetId) merged.overlayPresetId = sub.overlayPresetId;
+    if (sub.style && Object.keys(sub.style).length > 0) {
+      merged.style = { ...merged.style, ...sub.style };
+    }
+    if (Array.isArray(sub.overlays) && sub.overlays.length > 0) {
+      merged.overlays.push(...sub.overlays);
+    }
+    merged.sources.push(sub.matchedSource);
+  }
+  return {
+    presetId: merged.presetId,
+    scrollPresetId: merged.scrollPresetId,
+    overlayPresetId: merged.overlayPresetId,
+    style: merged.style,
+    overlays: merged.overlays,
+    matchedSource: merged.sources.join(' + ')
   };
 }
 
@@ -1632,6 +2020,9 @@ async function runVideoKitRenderJob({
   if (resolvedPreset.presetId) rpcParams.preset = resolvedPreset.presetId;
   if (resolvedPreset.scrollPresetId) rpcParams.scroll_preset = resolvedPreset.scrollPresetId;
   if (resolvedPreset.overlayPresetId) rpcParams.overlay_group_preset = resolvedPreset.overlayPresetId;
+  if (Array.isArray(resolvedPreset.overlays) && resolvedPreset.overlays.length > 0) {
+    rpcParams.overlays = resolvedPreset.overlays;
+  }
   if (resolvedVoice) {
     rpcParams.voicePath = resolvedVoice;
     rpcParams.voiceVolume = Number.isFinite(Number(voiceVolume)) ? Number(voiceVolume) : 1;
@@ -1822,6 +2213,13 @@ ipcMain.handle('videokit:clearLogs', async () => {
 
 ipcMain.handle('videokit:status', async (_event, payload = {}) => {
   const port = Number(payload.port) || 5080;
+  const rt = detectBundledVkRuntime();
+  const runtimeSummary = {
+    detected: rt.detected,
+    sourceDir: rt.sourceDir,
+    hasBundledNode: Boolean(rt.nodeBin),
+    hasBundledFfmpeg: Boolean(rt.ffmpegDir)
+  };
   try {
     const res = await vkHttpRequest(port, '/api/health', 'GET', null, 2500);
     return {
@@ -1829,6 +2227,7 @@ ipcMain.handle('videokit:status', async (_event, payload = {}) => {
       running: res.status === 200,
       managed: Boolean(vkServerProc && !vkServerProc.killed),
       port,
+      runtime: runtimeSummary,
       health: res.json || {}
     };
   } catch (_) {
@@ -1836,7 +2235,8 @@ ipcMain.handle('videokit:status', async (_event, payload = {}) => {
       ok: true,
       running: false,
       managed: Boolean(vkServerProc && !vkServerProc.killed),
-      port
+      port,
+      runtime: runtimeSummary
     };
   }
 });
@@ -1844,61 +2244,108 @@ ipcMain.handle('videokit:status', async (_event, payload = {}) => {
 let vkChromeProc = null;
 
 async function startVideoKitServerInternal(sourceDir, port = 5080) {
-  const cleanDir = String(sourceDir || '').trim();
   const p = Number(port) || 5080;
+  const rt = detectBundledVkRuntime();
+  let cleanDir = String(sourceDir || '').trim();
+  if (!cleanDir || !fs.existsSync(path.join(cleanDir, 'bin', 'videokit-web-server.cjs'))) {
+    if (rt.sourceDir && fs.existsSync(path.join(rt.sourceDir, 'bin', 'videokit-web-server.cjs'))) {
+      cleanDir = rt.sourceDir;
+      pushVkLog('info', `📦 自动使用内置绿色 VideoKit 运行环境：${cleanDir}`);
+    }
+  }
+
   try {
     const health = await vkHttpRequest(p, '/api/health', 'GET', null, 1500);
     if (health.status === 200) {
       pushVkLog('info', `🟢 检测到 VideoKit 已在 localhost:${p} 运行`);
-      return { ok: true, alreadyRunning: true, port: p, message: `VideoKit 本地服务已在 ${p} 端口运行` };
+      return { ok: true, alreadyRunning: true, port: p, sourceDir: cleanDir, message: `VideoKit 本地服务已在 ${p} 端口运行` };
     }
   } catch (_) {}
 
   if (!cleanDir || !fs.existsSync(path.join(cleanDir, 'bin', 'videokit-web-server.cjs'))) {
-    const msg = '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录';
+    const msg = '未找到 bin/videokit-web-server.cjs，请选择正确的 VideoKit 源码目录（或放入同级 runtime/VideoKit-Web）';
     pushVkLog('error', msg);
     return { ok: false, message: msg };
   }
 
+  // 先清理旧的托管进程与残留僵尸端口
   if (vkServerProc && !vkServerProc.killed) {
+    killProcessTreeSync(vkServerProc.pid);
     try { vkServerProc.kill(); } catch (_) {}
     vkServerProc = null;
   }
+  if (killListenerOnPortSync(p)) {
+    pushVkLog('info', `🧹 已自动清理占用 ${p} 端口的残留进程`);
+    await new Promise((r) => setTimeout(r, 400));
+  }
 
-  const nodeBin = process.platform === 'darwin'
-    ? (fs.existsSync('/opt/homebrew/bin/node') ? '/opt/homebrew/bin/node' : (fs.existsSync('/usr/local/bin/node') ? '/usr/local/bin/node' : 'node'))
-    : 'node';
+  let nodeBin = rt.nodeBin || '';
+  if (!nodeBin) {
+    if (process.platform === 'darwin') {
+      nodeBin = fs.existsSync('/opt/homebrew/bin/node')
+        ? '/opt/homebrew/bin/node'
+        : (fs.existsSync('/usr/local/bin/node') ? '/usr/local/bin/node' : 'node');
+    } else {
+      nodeBin = 'node';
+    }
+  }
+
+  const pathParts = [];
+  if (rt.ffmpegDir) pathParts.push(rt.ffmpegDir);
+  if (rt.nodeBin) pathParts.push(path.dirname(rt.nodeBin));
+  if (process.platform === 'darwin') {
+    pathParts.push('/opt/homebrew/opt/ffmpeg-full/bin', '/usr/local/bin', '/opt/homebrew/bin');
+  }
+  const extraPath = pathParts.length > 0 ? pathParts.join(path.delimiter) + path.delimiter : '';
 
   const env = {
     ...process.env,
-    ELECTRON_OVERRIDE_DIST_PATH: '/tmp',
+    PATH: extraPath + (process.env.PATH || ''),
+    ELECTRON_OVERRIDE_DIST_PATH: os.tmpdir(),
     VIDEOKIT_WEB_PORT: String(p)
   };
   delete env.ELECTRON_RUN_AS_NODE;
 
-  pushVkLog('info', `🚀 正在启动本地 VideoKit 服务（端口 ${p}）...`);
+  const rtTags = [];
+  if (rt.nodeBin) rtTags.push('内置Node');
+  if (rt.ffmpegDir) rtTags.push('内置FFmpeg');
+  pushVkLog('info', `🚀 正在启动本地 VideoKit 服务（端口 ${p}${rtTags.length ? ` · ${rtTags.join('+')}` : ''}）...`);
+
+  let stderrTail = '';
   vkServerProc = spawn(nodeBin, ['bin/videokit-web-server.cjs'], {
     cwd: cleanDir,
     env,
-    stdio: 'ignore',
-    detached: false
+    stdio: ['ignore', 'ignore', 'pipe'],
+    detached: false,
+    windowsHide: true
+  });
+  if (vkServerProc.stderr) {
+    vkServerProc.stderr.on('data', (chunk) => {
+      const txt = String(chunk || '').trim();
+      if (!txt) return;
+      stderrTail = (stderrTail + '\n' + txt).slice(-600);
+    });
+  }
+  vkServerProc.on('error', (err) => {
+    pushVkLog('error', `❌ 启动 Node 失败：${err.message}`);
   });
   vkServerProc.on('exit', () => {
     vkServerProc = null;
   });
 
-  for (let i = 0; i < 16; i += 1) {
+  for (let i = 0; i < 20; i += 1) {
     await new Promise((r) => setTimeout(r, 500));
     try {
       const h = await vkHttpRequest(p, '/api/health', 'GET', null, 1000);
       if (h.status === 200) {
         pushVkLog('ok', `✅ VideoKit 本地服务已启动（http://localhost:${p}）`);
-        return { ok: true, port: p, message: `VideoKit 本地服务已启动（http://localhost:${p}）` };
+        return { ok: true, port: p, sourceDir: cleanDir, message: `VideoKit 本地服务已启动（http://localhost:${p}）` };
       }
     } catch (_) {}
   }
-  pushVkLog('error', '❌ VideoKit 服务启动超时');
-  return { ok: false, message: 'VideoKit 服务启动超时，请确认该目录已运行过 npm install 与 npm run build:web' };
+  const errDetail = stderrTail ? `：${stderrTail.split(/\r?\n/).slice(-3).join(' | ')}` : '';
+  pushVkLog('error', `❌ VideoKit 服务启动超时${errDetail}`);
+  return { ok: false, message: `VideoKit 服务启动超时${errDetail || '，请检查 VideoKit 目录与依赖'}` };
 }
 
 function detectDedicatedChromeBinary(customPath = '') {
@@ -2135,14 +2582,23 @@ ipcMain.handle('videokit:stopChrome', async () => {
   return { ok: true, message: '当前没有由工作台托管运行中的专属剪辑 Chrome' };
 });
 
-ipcMain.handle('videokit:stopServer', async () => {
+ipcMain.handle('videokit:stopServer', async (_event, payload = {}) => {
+  const port = Number(payload?.port) || 5080;
+  let stopped = false;
   if (vkServerProc && !vkServerProc.killed) {
+    killProcessTreeSync(vkServerProc.pid);
     try { vkServerProc.kill(); } catch (_) {}
     vkServerProc = null;
-    pushVkLog('info', '⏹ 已停止由指挥台托管的 VideoKit 本地服务');
-    return { ok: true, message: '已停止由指挥台托管的 VideoKit 本地服务' };
+    stopped = true;
   }
-  return { ok: true, message: '当前没有由指挥台启动的 VideoKit 服务' };
+  if (killListenerOnPortSync(port)) {
+    stopped = true;
+  }
+  if (stopped) {
+    pushVkLog('info', `⏹ 已停止 VideoKit 本地服务并释放 ${port} 端口`);
+    return { ok: true, message: `已停止 VideoKit 本地服务并释放 ${port} 端口` };
+  }
+  return { ok: true, message: `当前 ${port} 端口没有运行中的 VideoKit 服务` };
 });
 
 ipcMain.handle('videokit:fetchPresets', async (_event, payload = {}) => {
@@ -2152,8 +2608,23 @@ ipcMain.handle('videokit:fetchPresets', async (_event, payload = {}) => {
     const res = await vkHttpRequest(port, '/api/presets', 'GET', null, 5000);
     if (res.status === 200 && res.json) {
       const customMap = await loadVideoKitCustomPresets(port, sourceDir);
-      const customNames = Array.from(customMap.values()).map((x) => x.name);
-      return { ok: true, presets: res.json, customNames };
+      const seenCustom = new Set();
+      const customItems = [];
+      for (const x of customMap.values()) {
+        const key = `${x.kind}:${x.name}`;
+        if (seenCustom.has(key)) continue;
+        seenCustom.add(key);
+        customItems.push({
+          name: x.name,
+          kind: x.kind || 'subtitle',
+          layerCount: Array.isArray(x.layers) ? x.layers.length : 0,
+          presetId: x.presetId || '',
+          source: x.source || '',
+          style: x.style || {}
+        });
+      }
+      const customNames = customItems.map((x) => x.name);
+      return { ok: true, presets: res.json, customNames, customItems };
     }
     return { ok: false, message: `拉取预设失败 (HTTP ${res.status})` };
   } catch (err) {

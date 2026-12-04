@@ -7412,11 +7412,17 @@ async function refreshVideoKitStatusUI() {
   const port = Number(document.getElementById('vkPortInput')?.value || cfg.port || 5080);
   try {
     const res = await window.deskAPI.vkStatus({ port });
+    const rt = res?.runtime;
+    const srcInput = document.getElementById('vkSourceDirInput');
+    if (rt?.sourceDir && srcInput && !srcInput.value.trim()) {
+      srcInput.value = rt.sourceDir;
+    }
+    const rtBadge = rt?.detected ? ' · 📦内置环境就绪' : '';
     if (res && res.running) {
-      badge.textContent = `🟢 运行中 (localhost:${port})`;
+      badge.textContent = `🟢 运行中 (localhost:${port})${rtBadge}`;
       badge.style.background = 'rgba(16,185,129,0.22)';
     } else {
-      badge.textContent = `⚪ 未启动 (localhost:${port})`;
+      badge.textContent = `⚪ 未启动 (localhost:${port})${rtBadge}`;
       badge.style.background = 'rgba(148,163,184,0.22)';
     }
   } catch (_) {
@@ -7767,7 +7773,8 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
   });
 
   document.getElementById('vkStopServerBtn')?.addEventListener('click', async () => {
-    const res = await window.deskAPI.vkStopServer();
+    const port = Number(portInput.value) || 5080;
+    const res = await window.deskAPI.vkStopServer({ port });
     showToast(res?.message || '已停止');
     refreshVideoKitStatusUI();
   });
@@ -7787,12 +7794,142 @@ async function evaluateVideoKitBridgeForAccount(account, incomingMsg) {
     const res = await window.deskAPI.vkFetchPresets({ port, sourceDir: sourceDirInput.value.trim() });
     if (res && res.ok && res.presets) {
       const subEntries = Object.entries(res.presets.subtitle_presets || {});
-      const preview = subEntries.slice(0, 18).map(([id, meta]) => meta?.name ? `${id}(${meta.name})` : id).join('、');
-      const customTip = Array.isArray(res.customNames) && res.customNames.length > 0
-        ? `\n已识别 VideoKit 自定义持久化预设 (${res.customNames.length})：${res.customNames.join('、')}`
-        : '\n提示：VideoKit 网页端自建预设若仅保存在浏览器缓存中，请登记到下方「4️⃣ 常用字幕配方库」即可 100% 精准复刻。';
-      presetBox.textContent = `内置字幕预设 ${subEntries.length} 个：${preview}${subEntries.length > 18 ? ' ...' : ''}${customTip}`;
-      showToast(`✅ 已拉取 ${subEntries.length} 个 VideoKit 实时预设`);
+      const scrollEntries = Object.entries(res.presets.scroll_presets || {});
+      const overlayEntries = Object.entries(res.presets.overlay_presets || {});
+      const allEntries = [
+        ...subEntries.map(([id, meta]) => ({ id, kind: '字幕', meta: meta || {} })),
+        ...scrollEntries.map(([id, meta]) => ({ id, kind: '滚动', meta: meta || {} })),
+        ...overlayEntries.map(([id, meta]) => ({ id, kind: '叠加', meta: meta || {} }))
+      ];
+
+      presetBox.innerHTML = '';
+      presetBox.style.maxHeight = '210px';
+
+      const summaryEl = document.createElement('div');
+      summaryEl.style.marginBottom = '6px';
+      const customList = Array.isArray(res.customItems) ? res.customItems : [];
+      const customText = customList.length > 0
+        ? `｜自定义持久化预设 ${customList.length} 个`
+        : '｜网页端浏览器缓存自建预设可在下方「4」登记复刻';
+      summaryEl.textContent = `已拉取：字幕 ${subEntries.length} 个 · 滚动 ${scrollEntries.length} 个 · 叠加 ${overlayEntries.length} 个${customText}（点下方编号可预览样式与一键填入配方）`;
+      presetBox.appendChild(summaryEl);
+
+      const chipWrap = document.createElement('div');
+      chipWrap.style.cssText = 'display:flex; flex-wrap:wrap; gap:5px; margin-bottom:6px;';
+
+      const detailCard = document.createElement('div');
+      detailCard.style.cssText = 'display:none; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.75); border:1px solid rgba(148,163,184,0.25); font-size:12px;';
+
+      const renderPresetVisualPreview = (entry) => {
+        const m = entry.meta || {};
+        const st = (m.style && typeof m.style === 'object') ? m.style : m;
+        const label = m.name || m.label || m.title || m.displayName || m.cnName || '';
+        const bgColor = st.bgColor || st.backgroundColor || st.boxColor || '#111827';
+        const textColor = st.color || st.textColor || st.fontColor || '#FFFFFF';
+        const fontSize = st.fontSize || m.fontSize || '';
+        const fontFamily = st.fontFamily || m.fontFamily || m.font || '';
+        const strokeColor = st.strokeColor || st.outlineColor || st.borderColor || '';
+        const pos = st.position || st.align || m.position || '';
+
+        const paramSummary = [
+          label ? `名称: ${label}` : 'VideoKit 未返回中文名称（仅编号）',
+          fontSize ? `字号: ${fontSize}` : '',
+          fontFamily ? `字体: ${fontFamily}` : '',
+          textColor ? `字色: ${textColor}` : '',
+          strokeColor ? `描边: ${strokeColor}` : '',
+          pos ? `位置: ${pos}` : ''
+        ].filter(Boolean).join(' · ');
+
+        detailCard.style.display = 'block';
+        detailCard.innerHTML = `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:10px; flex:1; min-width:220px;">
+              <div style="min-width:108px; max-width:180px; padding:6px 10px; border-radius:6px; background:${escapeHtml(String(bgColor))}; color:${escapeHtml(String(textColor))}; border:1px solid ${escapeHtml(String(strokeColor || 'rgba(255,255,255,0.25)'))}; font-weight:600; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+                ${escapeHtml(label || entry.id)}
+              </div>
+              <div style="line-height:1.45; opacity:0.92;">
+                <div><strong>${escapeHtml(entry.id)}</strong>（${escapeHtml(entry.kind)}预设）</div>
+                <div style="opacity:0.8;">${escapeHtml(paramSummary)}</div>
+              </div>
+            </div>
+            <button type="button" class="btn-secondary vk-apply-preset-btn" style="padding:4px 10px; font-size:12px;">填入下方配方</button>
+          </div>
+        `;
+
+        detailCard.querySelector('.vk-apply-preset-btn')?.addEventListener('click', () => {
+          const nameInput = document.getElementById('vkRecipeNameInput');
+          const baseInput = document.getElementById('vkRecipeBaseInput');
+          const styleInput = document.getElementById('vkRecipeStyleInput');
+          if (baseInput) baseInput.value = entry.id;
+          if (nameInput && !nameInput.value.trim()) {
+            nameInput.value = label || entry.id;
+          }
+          if (styleInput) {
+            const compactStyle = {};
+            if (fontSize) compactStyle.fontSize = fontSize;
+            if (textColor) compactStyle.color = textColor;
+            if (bgColor && bgColor !== '#111827') compactStyle.backgroundColor = bgColor;
+            if (fontFamily) compactStyle.fontFamily = fontFamily;
+            styleInput.value = Object.keys(compactStyle).length > 0 ? JSON.stringify(compactStyle) : '';
+          }
+          showToast(`已将 ${entry.id} 填入下方「4️⃣ 常用字幕配方库」`);
+        });
+      };
+
+      const maxChips = 60;
+      allEntries.slice(0, maxChips).forEach((entry) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'btn-ghost';
+        chip.style.cssText = 'padding:2px 7px; font-size:11px; line-height:1.4;';
+        const mName = entry.meta?.name || entry.meta?.label || entry.meta?.title || '';
+        chip.textContent = mName ? `${entry.id}·${mName}` : entry.id;
+        chip.title = `点击查看 ${entry.id} 样式预览与一键填入配方`;
+        chip.addEventListener('click', () => {
+          chipWrap.querySelectorAll('button').forEach((b) => b.classList.remove('is-active'));
+          chip.classList.add('is-active');
+          renderPresetVisualPreview(entry);
+        });
+        chipWrap.appendChild(chip);
+      });
+
+      if (allEntries.length > maxChips) {
+        const moreSpan = document.createElement('span');
+        moreSpan.style.cssText = 'font-size:11px; opacity:0.7; align-self:center;';
+        moreSpan.textContent = `等共 ${allEntries.length} 个（在下方「底层预设编号」可直接输任意编号如 se-01 / sc-239）`;
+        chipWrap.appendChild(moreSpan);
+      }
+
+      if (customList.length > 0) {
+        const customHeader = document.createElement('div');
+        customHeader.style.cssText = 'font-size:11px; font-weight:600; color:#a5b4fc; margin:4px 0;';
+        customHeader.textContent = `✨ 已自动抓取 VideoKit 自建预设 (${customList.length} 个 · 直接拿名字建监控文件夹即可，支持「T字幕+覆层组」用 + 号组合)：`;
+        presetBox.appendChild(customHeader);
+
+        const customWrap = document.createElement('div');
+        customWrap.style.cssText = 'display:flex; flex-wrap:wrap; gap:5px; margin-bottom:8px;';
+        customList.slice(0, 80).forEach((c) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-secondary';
+          btn.style.cssText = 'padding:2px 8px; font-size:11px; line-height:1.4;';
+          const badge = c.kind === 'overlay_group' ? `[覆层·${c.layerCount || 1}层]` : (c.kind === 'decor' ? '[装饰]' : '[T字幕]');
+          btn.textContent = `${badge} ${c.name}`;
+          btn.title = '点击复制预设名（直接用于监控子文件夹名）并预览';
+          btn.addEventListener('click', () => {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(c.name).catch(() => {});
+            }
+            showToast(`📋 已复制自建预设名「${c.name}」，直接新建同名监控子文件夹即可生效`);
+          });
+          customWrap.appendChild(btn);
+        });
+        presetBox.appendChild(customWrap);
+      }
+
+      presetBox.appendChild(chipWrap);
+      presetBox.appendChild(detailCard);
+      showToast(`✅ 已拉取 ${allEntries.length} 个 VideoKit 实时预设`);
     } else {
       presetBox.textContent = `❌ ${res?.message || '拉取失败，请先启动本地服务'}`;
     }

@@ -17,7 +17,7 @@ contextBridge.exposeInMainWorld('deskAPI', {
   clearWebCache: (partitions) => ipcRenderer.invoke('system:clearWebCache', partitions),
   vkStatus: (payload) => ipcRenderer.invoke('videokit:status', payload),
   vkStartServer: (payload) => ipcRenderer.invoke('videokit:startServer', payload),
-  vkStopServer: () => ipcRenderer.invoke('videokit:stopServer'),
+  vkStopServer: (payload) => ipcRenderer.invoke('videokit:stopServer', payload),
   vkFetchPresets: (payload) => ipcRenderer.invoke('videokit:fetchPresets', payload),
   vkRenderTask: (payload) => ipcRenderer.invoke('videokit:renderTask', payload),
   vkSyncWatchFolders: (payload) => ipcRenderer.invoke('videokit:syncWatchFolders', payload),
